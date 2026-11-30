@@ -538,7 +538,8 @@ are ignored), and a comment that breaks `alwaysRun`, `model` or `temperature`.
 
 `effort` sets how much reasoning the model spends on that agent's passes. It works
 on `anthropic/…`, `openai/…` (or an `upstream: "openai"` alias), Gemini 3 and later
-on `google/…` or `google-vertex/…` (only `low`, `medium` or `high`), and `xai/…`
+on `google/…` or `google-vertex/…` (by its `gemini-…` id; only `low`, `medium` or
+`high`), and `xai/…`
 models. For other models the review prints a note and ignores it. Leave it out to
 use the model's default. A higher level costs more and takes longer, so set it on
 the agent that needs depth (a correctness reviewer that must trace callers), not on

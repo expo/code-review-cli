@@ -820,7 +820,7 @@ export function buildAgentEfforts(config: LoadedConfig): Map<string, AgentEffort
  * A one-time run note for an `effort` that has no effect. It states a fact about the
  * setup, not about a pass, so it stays true when a later step (a blocking pre-check, the
  * budget) skips the agent. The cases: the agent's model runs through OpenCode on a
- * provider ecr passes no level to (`opencodeEffortStyle` is null); a Gemini 2.5 or older
+ * model ecr passes no level to (`opencodeEffortStyle` is null); a Gemini 2.5 or older
  * model, which takes a thinking budget (`google-budget`); a Google model with a level its
  * OpenCode adapter does not take (`GOOGLE_THINKING_LEVELS`); an OpenCode-routed
  * agent whose id is also an OpenCode built-in agent (`OPENCODE_BUILTIN_AGENTS`); an agent
@@ -915,7 +915,7 @@ export function agentEffortNote(
   if (viaOpencode.length > 0) {
     notes.push(
       `\`effort\` has no effect for ${viaOpencode.join(", ")}: the model of each runs through ` +
-        `OpenCode on a provider ecr passes no level to (ecr passes one only for ${EFFORT_PROVIDERS})`,
+        `OpenCode on a model ecr passes no level to (ecr passes one only for ${EFFORT_PROVIDERS})`,
     );
   }
   if (googleBudget.length > 0) {
@@ -966,7 +966,7 @@ export function agentEffortNote(
 
 /** The model families ecr passes an effort level to, for the run notes. */
 const EFFORT_PROVIDERS =
-  '`anthropic/…`, `openai/…` (or an `upstream: "openai"` alias), `google/…` or `google-vertex/…` (Gemini 3 and later), or `xai/…`';
+  '`anthropic/…`, `openai/…` (or an `upstream: "openai"` alias), `google/gemini-…` or `google-vertex/gemini-…` (Gemini 3 and later, by its own model id, not an OpenCode model alias), or `xai/…`';
 
 /**
  * Preserve actionable process diagnostics without copying arbitrary stderr into a

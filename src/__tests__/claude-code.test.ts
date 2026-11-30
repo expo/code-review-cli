@@ -938,10 +938,10 @@ test("agentEffortNote: OpenAI, Google and xAI models take a level through OpenCo
   const named = (note: string | null) => note?.match(/has no effect for ([^:]+):/)?.[1];
   const note = agentEffortNote(agents, engineOf, auth);
   expect(note).toContain(
-    "the model of each runs through OpenCode on a provider ecr passes no level to (ecr passes one only for `anthropic/…`",
+    "the model of each runs through OpenCode on a model ecr passes no level to (ecr passes one only for `anthropic/…`",
   );
   expect(note).toContain(
-    '(ecr passes one only for `anthropic/…`, `openai/…` (or an `upstream: "openai"` alias), `google/…` or `google-vertex/…` (Gemini 3 and later), or `xai/…`)',
+    '(ecr passes one only for `anthropic/…`, `openai/…` (or an `upstream: "openai"` alias), `google/gemini-…` or `google-vertex/gemini-…` (Gemini 3 and later, by its own model id, not an OpenCode model alias), or `xai/…`)',
   );
   expect(named(note)).toBe("muse");
   // Without the alias's auth entry, `openai-api` is not known to be OpenAI.
@@ -977,6 +977,16 @@ test("agentEffortNote: a Google level the pinned adapter rejects is named with t
   expect(note).not.toContain("ok (");
 });
 
+test("agentEffortNote: a Gemini model under an OpenCode model alias takes no level and is named", () => {
+  // OpenCode can map `google/review-pro` to a Gemini id; ecr sees only the alias name.
+  const agents = [
+    { id: "pro", effort: "high", model: "google/review-pro" },
+  ] as unknown as LoadedAgent[];
+  const note = agentEffortNote(agents, { pro: "opencode" }, []);
+  expect(note).toContain("has no effect for pro: the model of each runs through OpenCode");
+  expect(note).toContain("by its own model id, not an OpenCode model alias");
+});
+
 test("agentEffortNote: a Google-upstream alias takes no level and is named", () => {
   const agents = [
     { id: "gem", effort: "high", model: "gemini-api/gemini-4-neon" },
@@ -985,7 +995,7 @@ test("agentEffortNote: a Google-upstream alias takes no level and is named", () 
     { provider: "gemini-api", mode: "api-key", tokenEnv: "GEMINI_KEY_2", upstream: "google" },
   ] as unknown as AuthConfigEntry[];
   expect(agentEffortNote(agents, { gem: "opencode" }, auth)).toContain(
-    "has no effect for gem: the model of each runs through OpenCode on a provider ecr passes no level to",
+    "has no effect for gem: the model of each runs through OpenCode on a model ecr passes no level to",
   );
 });
 
