@@ -941,7 +941,7 @@ test("agentEffortNote: OpenAI, Google and xAI models take a level through OpenCo
     "the model of each runs through OpenCode on a model ecr passes no level to (ecr passes one only for `anthropic/…`",
   );
   expect(note).toContain(
-    '(ecr passes one only for `anthropic/…`, `openai/…` (or an `upstream: "openai"` alias), `google/gemini-…` or `google-vertex/gemini-…` (Gemini 3 and later, by its own model id, not an OpenCode model alias), or `xai/…`)',
+    '(ecr passes one only for `anthropic/…`, `openai/…` (or an `upstream: "openai"` alias), `google/gemini-…` or `google-vertex/gemini-…` (Gemini 3 and later; the model id, or the OpenCode model alias, must start with `gemini-`), or `xai/…`)',
   );
   expect(named(note)).toBe("muse");
   // Without the alias's auth entry, `openai-api` is not known to be OpenAI.
@@ -984,7 +984,7 @@ test("agentEffortNote: a Gemini model under an OpenCode model alias takes no lev
   ] as unknown as LoadedAgent[];
   const note = agentEffortNote(agents, { pro: "opencode" }, []);
   expect(note).toContain("has no effect for pro: the model of each runs through OpenCode");
-  expect(note).toContain("by its own model id, not an OpenCode model alias");
+  expect(note).toContain("must start with `gemini-`");
 });
 
 test("agentEffortNote: a Google-upstream alias takes no level and is named", () => {

@@ -227,8 +227,8 @@ correctness reviewer ended a pass after a median of 8 turns [observed].
 - **Each engine maps the level to what its model takes.** The claude-code engine passes the CLI's
   `--effort`. OpenCode passes it as a model option for the providers whose adapter takes a level:
   OpenAI (and an `upstream: "openai"` alias), Gemini 3 and later on `google`/`google-vertex`, and
-  xAI (`opencodeEffortStyle`). Gemini is recognized by its `gemini-…` id, so an OpenCode model alias for it
-  gets none. Everything else gets no level: other providers and aliases, Claude
+  xAI (`opencodeEffortStyle`). Gemini is recognized by a model id that starts with `gemini-`, so an OpenCode
+  model alias with another name gets none. Everything else gets no level: other providers and aliases, Claude
   on Vertex (another adapter), Gemini 2.5 and older (they take a thinking budget, not a level), and
   Gemini `xhigh`/`max` (the bundled Google adapter rejects them). The pinned OpenCode behavior was
   checked against a mock endpoint [observed]; re-check it when the pins move.

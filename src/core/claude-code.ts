@@ -966,7 +966,7 @@ export function agentEffortNote(
 
 /** The model families ecr passes an effort level to, for the run notes. */
 const EFFORT_PROVIDERS =
-  '`anthropic/…`, `openai/…` (or an `upstream: "openai"` alias), `google/gemini-…` or `google-vertex/gemini-…` (Gemini 3 and later, by its own model id, not an OpenCode model alias), or `xai/…`';
+  '`anthropic/…`, `openai/…` (or an `upstream: "openai"` alias), `google/gemini-…` or `google-vertex/gemini-…` (Gemini 3 and later; the model id, or the OpenCode model alias, must start with `gemini-`), or `xai/…`';
 
 /**
  * Preserve actionable process diagnostics without copying arbitrary stderr into a
