@@ -1,8 +1,10 @@
 import { existsSync } from "node:fs";
 import {
+  appendFile,
   lstat,
   mkdir,
   mkdtemp,
+  readdir,
   readFile,
   realpath,
   rm,
@@ -11,6 +13,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { describe, expect, test } from "bun:test";
 
@@ -35,7 +38,7 @@ import {
 } from "../commands/attach.js";
 import { run, spawnPiped } from "../core/exec.js";
 import { resolveOpencodeCli } from "../core/opencode.js";
-import { buildClaudeSessionExport } from "../core/session-archive.js";
+import { buildClaudeSessionExport, sessionTag, zipEntries } from "../core/session-archive.js";
 import type { SessionIndexPass } from "../core/session-archive.js";
 
 function pass(agent: string, title: string, scope?: string): SessionIndexPass {
@@ -155,6 +158,142 @@ async function endedPid(): Promise<number> {
   await new Promise((resolve) => child.once("exit", resolve));
   return child.pid!;
 }
+
+const STORED_REPO = "octo/app";
+const STORED_PR = 7;
+
+/** Serves the releases under $FAKE_GH_STORE, as `<tag>/publishedAt` and `<tag>/sessions.zip`. */
+const FAKE_GH = `#!/bin/sh
+tag="$3"
+case "$1 $2" in
+  "api --paginate")
+    awk -v prefix="refs/tags/\${3#*matching-refs/tags/}" 'index($0, prefix) == 1' "$FAKE_GH_STORE/refs"
+    ;;
+  "release view")
+    [ -d "$FAKE_GH_STORE/$tag" ] || exit 1
+    printf '{"tagName":"%s","publishedAt":"%s"}\\n' "$tag" "$(cat "$FAKE_GH_STORE/$tag/publishedAt")"
+    ;;
+  "release download")
+    while [ "$1" != "--dir" ]; do shift; done
+    cp "$FAKE_GH_STORE/$tag/sessions.zip" "$2/sessions.zip"
+    ;;
+  *) exit 1 ;;
+esac
+`;
+
+/** Records its working directory and the entries of that directory, then ends. */
+const FAKE_CLAUDE = `#!/bin/sh
+{ pwd; ls -A; } > "$FAKE_CLAUDE_STARTED"
+`;
+
+interface FakeStore {
+  home: string;
+  /** A directory outside any git repository. Attach refuses a gh that is inside its working directory. */
+  outside: string;
+  env: NodeJS.ProcessEnv;
+  /** The temp directory the attach under test uses. */
+  tmp: string;
+  /** File a release for `headSha`. `recorded` is the commit its index names. */
+  file: (headSha: string, runId: string, publishedAt: string, recorded?: string) => Promise<string>;
+  /** Where the fake claude started and what it found there, or null when it did not start. */
+  started: () => Promise<{ cwd: string; entries: string[] } | null>;
+}
+
+/** A session store and a claude CLI that are scripts, so `ecr attach` runs from start to end. */
+async function makeFakeStore(): Promise<FakeStore> {
+  const home = await mkdtemp(path.join(await realpath(tmpdir()), "ecr-attach-cli-"));
+  const bin = path.join(home, "bin");
+  const store = path.join(home, "store");
+  const tmp = path.join(home, "tmp");
+  const outside = path.join(home, "outside");
+  const startedPath = path.join(home, "claude-started");
+  await mkdir(bin);
+  await mkdir(store);
+  await mkdir(tmp);
+  await mkdir(outside);
+  await writeFile(path.join(store, "refs"), "");
+  await writeFile(path.join(bin, "gh"), FAKE_GH, { mode: 0o755 });
+  await writeFile(path.join(bin, "claude"), FAKE_CLAUDE, { mode: 0o755 });
+  return {
+    home,
+    outside,
+    tmp,
+    env: {
+      ...process.env,
+      PATH: `${bin}${path.delimiter}${process.env.PATH}`,
+      TMPDIR: tmp,
+      SESSION_STORE_REPO: "octo/store",
+      FAKE_GH_STORE: store,
+      FAKE_CLAUDE_STARTED: startedPath,
+    },
+    file: async (headSha, runId, publishedAt, recorded = headSha) => {
+      const tag = sessionTag(STORED_REPO, STORED_PR, headSha, runId);
+      const built = buildClaudeSessionExport({
+        agent: "correctness",
+        system: "",
+        text: "review this",
+        model: "anthropic/claude-haiku-4-5",
+        cwd: tmpdir(),
+        stdout: "{}",
+        cost: 0,
+        tokens: {},
+      });
+      const index = {
+        repo: STORED_REPO,
+        pullRequest: STORED_PR,
+        headSha: recorded,
+        createdAt: publishedAt,
+        cliVersion: "0.0.0",
+        opencodeVersion: "0.0.0",
+        passes: [
+          {
+            agent: "correctness",
+            title: "review-correctness-c0",
+            sessionId: built.sessionId,
+            file: "opencode/correctness.json",
+            source: "claude",
+          },
+        ],
+      };
+      await mkdir(path.join(store, tag), { recursive: true });
+      await writeFile(path.join(store, tag, "publishedAt"), publishedAt);
+      await writeFile(
+        path.join(store, tag, "sessions.zip"),
+        zipEntries([
+          { name: "index.json", data: Buffer.from(JSON.stringify(index)) },
+          { name: "opencode/correctness.json", data: Buffer.from(built.json) },
+        ]),
+      );
+      await appendFile(path.join(store, "refs"), `refs/tags/${tag}\n`);
+      return tag;
+    },
+    started: async () => {
+      if (!existsSync(startedPath)) {
+        return null;
+      }
+      const [cwd, ...entries] = (await readFile(startedPath, "utf8")).trim().split("\n");
+      return { cwd: cwd!, entries };
+    },
+  };
+}
+
+/** Run `ecr attach` for the stored pull request as its own process, in `cwd`. */
+async function runAttach(
+  fake: FakeStore,
+  cwd: string,
+  args: string[] = [],
+): Promise<{ code: number; stderr: string }> {
+  const cli = fileURLToPath(new URL("../cli.ts", import.meta.url));
+  const result = await run(
+    process.execPath,
+    [cli, "attach", "--pr", String(STORED_PR), "--repo", STORED_REPO, ...args],
+    { cwd, env: fake.env, check: false },
+  );
+  return { code: result.code, stderr: result.stderr };
+}
+
+const HEAD_A = "a".repeat(40);
+const HEAD_B = "b".repeat(40);
 
 describe("Attaching to a stored review", () => {
   test("should point the prompt bar at the model recorded on the pass", () => {
@@ -1076,4 +1215,175 @@ describe("Attaching to a stored review", () => {
       await rm(stale, { recursive: true, force: true });
     }
   });
+
+  test("should remove the locked entry of a killed worktree add and keep a running one", async () => {
+    const { home, clone, sha } = await makeCloneMissingHead();
+    const tmpRoot = await realpath(tmpdir());
+    const killed = await mkdtemp(path.join(tmpRoot, "ecr-attach-"));
+    const running = await mkdtemp(path.join(tmpRoot, "ecr-attach-"));
+    try {
+      for (const attachDir of [killed, running]) {
+        const worktree = path.join(attachDir, "checkout");
+        await gitIn(clone, ["worktree", "add", "-q", "--detach", worktree]);
+        // Git holds this lock from the start of `git worktree add` to its end.
+        await gitIn(clone, ["worktree", "lock", "--reason", "initializing", worktree]);
+        await rm(worktree, { recursive: true, force: true });
+      }
+      // The next attach removes the temp directory of a killed attach, and not of a running one.
+      await rm(killed, { recursive: true, force: true });
+      expect(await gitIn(clone, ["worktree", "list", "--porcelain"])).not.toContain("prunable");
+
+      const dir = path.join(home, "attach");
+      await mkdir(dir);
+      const checkout = await checkoutRecordedCommit({ root: clone, dir, sha });
+      const listed = await gitIn(clone, ["worktree", "list", "--porcelain"]);
+      expect(listed).not.toContain(killed);
+      expect(listed).toContain(running);
+      await removeCheckout(clone, checkout);
+    } finally {
+      await rm(home, { recursive: true, force: true });
+      await rm(killed, { recursive: true, force: true });
+      await rm(running, { recursive: true, force: true });
+    }
+  });
+
+  test("should turn off a hook that only the config of the worktree defines", async () => {
+    const { home, clone, sha } = await makeCloneMissingHead();
+    try {
+      const hookRan = path.join(home, "worktree-hook-ran");
+      const included = path.join(home, "worktree-only.gitconfig");
+      await gitIn(clone, ["config", "-f", included, "hook.probe.event", "post-checkout"]);
+      await gitIn(clone, ["config", "-f", included, "hook.probe.command", `touch ${hookRan}`]);
+      // This include matches the git directory of a linked worktree, and not the clone's.
+      await gitIn(clone, ["config", "includeIf.gitdir:**/worktrees/**.path", included]);
+      const dir = path.join(home, "attach");
+      await mkdir(dir);
+      const checkout = await checkoutRecordedCommit({ root: clone, dir, sha });
+      await run("git", ["checkout", "-q", "-f", "HEAD"], { cwd: checkout.path, env: checkout.env });
+      expect(existsSync(hookRan)).toBe(false);
+      await removeCheckout(clone, checkout);
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  test("should remove the worktree and its entry when the terminal closes", async () => {
+    const { home, clone, sha } = await makeCloneMissingHead();
+    const dir = path.join(home, "attach");
+    await mkdir(dir);
+    const script = path.join(home, "parent.ts");
+    const attachModule = fileURLToPath(new URL("../commands/attach.ts", import.meta.url));
+    await writeFile(
+      script,
+      `import { checkoutRecordedCommit } from ${JSON.stringify(attachModule)};\n` +
+        `await checkoutRecordedCommit(${JSON.stringify({ root: clone, dir, sha })});\n` +
+        `console.log("ready");\n` +
+        `setInterval(() => {}, 1000);\n`,
+    );
+    const parent = spawnPiped(process.execPath, [script]);
+    try {
+      const exited = new Promise<number | null>((resolve) => parent.once("exit", resolve));
+      await Promise.race([
+        new Promise((resolve) => parent.stdout?.once("data", resolve)),
+        exited.then((code) => Promise.reject(new Error(`the parent exited early: ${code}`))),
+      ]);
+      expect(existsSync(path.join(dir, "checkout", "pr.txt"))).toBe(true);
+      parent.kill("SIGHUP");
+      expect(await exited).toBe(129);
+      expect(existsSync(path.join(dir, "checkout"))).toBe(false);
+      expect(existsSync(path.join(clone, ".git", "worktrees", "checkout"))).toBe(false);
+    } finally {
+      parent.kill("SIGKILL");
+      await rm(home, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  test("should open the newest archive of the pull request in an empty directory", async () => {
+    const fake = await makeFakeStore();
+    try {
+      await fake.file(HEAD_A, "100", "2026-01-01T00:00:00Z");
+      const newest = await fake.file(HEAD_B, "200", "2026-01-02T00:00:00Z");
+      const { code, stderr } = await runAttach(fake, fake.outside);
+      expect(stderr).toContain(`attach: opening ${newest}, a review of ${HEAD_B}.`);
+      expect(code).toBe(0);
+      const started = await fake.started();
+      expect(path.basename(started!.cwd)).toBe("empty");
+      expect(started!.entries).toEqual([]);
+      // The transcript goes with the temp directory when attach ends.
+      expect(await readdir(fake.tmp)).toEqual([]);
+    } finally {
+      await rm(fake.home, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  test("should open the archive of the run that --run names", async () => {
+    const fake = await makeFakeStore();
+    try {
+      const older = await fake.file(HEAD_A, "100", "2026-01-01T00:00:00Z");
+      await fake.file(HEAD_B, "200", "2026-01-02T00:00:00Z");
+      const { code, stderr } = await runAttach(fake, fake.outside, ["--run", "100"]);
+      expect(stderr).toContain(`attach: opening ${older}, a review of ${HEAD_A}.`);
+      expect(code).toBe(0);
+    } finally {
+      await rm(fake.home, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  test("should stop when the archive records another commit than its tag", async () => {
+    const fake = await makeFakeStore();
+    try {
+      await fake.file(HEAD_A, "100", "2026-01-01T00:00:00Z", HEAD_B);
+      const { code, stderr } = await runAttach(fake, fake.outside);
+      expect(stderr).toContain(
+        `records commit ${HEAD_B}, which is not the head it is filed under.`,
+      );
+      expect(code).toBe(2);
+      expect(await fake.started()).toBeNull();
+      expect(await readdir(fake.tmp)).toEqual([]);
+    } finally {
+      await rm(fake.home, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  test("should stop when --sha is another commit with the same first digits", async () => {
+    const fake = await makeFakeStore();
+    try {
+      await fake.file(HEAD_A, "100", "2026-01-01T00:00:00Z");
+      const sameStart = `${"a".repeat(39)}b`;
+      const { code, stderr } = await runAttach(fake, fake.outside, ["--sha", sameStart]);
+      expect(stderr).toContain(
+        `records commit ${HEAD_A}, which is not the head it is filed under.`,
+      );
+      expect(code).toBe(2);
+      expect(await fake.started()).toBeNull();
+    } finally {
+      await rm(fake.home, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  test("should put the reviewed commit on disk only with --checkout", async () => {
+    const fake = await makeFakeStore();
+    const { home, clone, sha } = await makeCloneMissingHead();
+    try {
+      await fake.file(sha, "100", "2026-01-01T00:00:00Z");
+      const before = await gitIn(clone, ["rev-parse", "HEAD"]);
+
+      expect((await runAttach(fake, clone)).code).toBe(0);
+      expect((await fake.started())!.entries).toEqual([]);
+
+      expect((await runAttach(fake, clone, ["--checkout"])).code).toBe(0);
+      const started = await fake.started();
+      expect(path.basename(started!.cwd)).toBe("checkout");
+      expect(started!.entries).toContain("pr.txt");
+
+      expect(await readdir(fake.tmp)).toEqual([]);
+      expect((await gitIn(clone, ["worktree", "list"])).split("\n")).toHaveLength(1);
+      expect(await gitIn(clone, ["rev-parse", "HEAD"])).toBe(before);
+      expect(existsSync(path.join(clone, "pr.txt"))).toBe(false);
+      expect(existsSync(path.join(home, "hook-ran"))).toBe(false);
+    } finally {
+      await rm(fake.home, { recursive: true, force: true });
+      await rm(home, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

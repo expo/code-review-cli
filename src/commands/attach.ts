@@ -1,6 +1,6 @@
 // @ref LLP 0007#session-archive [implements] — an anthropic pass opens in Claude Code, any other pass opens in OpenCode; the PR code is on disk only with --checkout
 import { randomBytes } from "node:crypto";
-import { readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -55,16 +55,18 @@ is unset.
 
 --repo defaults from the checkout's git remote. The newest archive for the pull
 request is used. --sha limits the search to one head commit, and --run to one
-workflow run. --list prints matches and does not download.
+workflow run. --run takes the last part of a tag that --list prints. A rerun
+has its own id, such as 123-2. --list prints matches and does not download.
 
 By default the pass opens in an empty temporary directory. It sees the stored
 transcript, and no code. The pull request can come from a fork, so its code is
 put on disk only when you ask. --checkout fetches the reviewed commit and adds
-it as a temporary detached worktree of this clone. The hooks, filters, and diff
-drivers of the clone do not run in it, also for git commands in the session,
-and its symlinks are plain files. The worktree is removed when attach ends. The
-fetched commit stays in the object store of the clone. Your own branch and
-files stay as they are.
+it as a temporary detached worktree of this clone. The hooks and filters of the
+clone do not run in it, also for git commands in the session. The pull request
+cannot select a diff driver. A diff tool that your own git config selects still
+runs. The symlinks of the commit are plain files. The worktree is removed when
+attach ends. The fetched commit stays in the object store of the clone. Your
+own branch and files stay as they are.
 
 --agent picks a pass. The default is the first reviewer pass. --session picks
 one pass by its session id, for a second chunk or the same agent in another
@@ -145,6 +147,9 @@ function fail(message: string): void {
   process.exitCode = 2;
 }
 
+/** How many `gh release view` calls run at the same time. */
+const RELEASE_VIEWS_AT_ONCE = 6;
+
 /**
  * The archives stored under `prefix` whose tag passes `keep`.
  * Tags are found by prefix, so the answer does not depend on how many releases the store holds.
@@ -162,25 +167,32 @@ async function listReleases(
     ["api", "--paginate", `repos/${store}/git/matching-refs/tags/${prefix}`, "--jq", ".[].ref"],
     { cwd },
   );
-  const releases: ListedRelease[] = [];
-  for (const ref of stdout.split("\n")) {
-    const tag = ref.trim().replace(/^refs\/tags\//, "");
-    if (!tag || !keep(tag)) {
-      continue;
+  const tags = stdout
+    .split("\n")
+    .map((ref) => ref.trim().replace(/^refs\/tags\//, ""))
+    .filter((tag) => tag && keep(tag));
+  // A pull request with many pushes has many archives, and one request after another is slow.
+  const viewed: (ListedRelease | undefined)[] = Array.from({ length: tags.length });
+  let next = 0;
+  const viewNext = async (): Promise<void> => {
+    while (next < tags.length) {
+      const at = next++;
+      const tag = tags[at]!;
+      const view = await run(
+        gh,
+        ["release", "view", tag, "--repo", store, "--json", "publishedAt"],
+        { cwd, check: false },
+      );
+      // A tag can outlive its release.
+      if (view.code !== 0) {
+        continue;
+      }
+      const { publishedAt } = JSON.parse(view.stdout) as { publishedAt?: string };
+      viewed[at] = { tag, publishedAt: publishedAt ?? "" };
     }
-    const viewed = await run(
-      gh,
-      ["release", "view", tag, "--repo", store, "--json", "publishedAt"],
-      { cwd, check: false },
-    );
-    // A tag can outlive its release.
-    if (viewed.code !== 0) {
-      continue;
-    }
-    const { publishedAt } = JSON.parse(viewed.stdout) as { publishedAt?: string };
-    releases.push({ tag, publishedAt: publishedAt ?? "" });
-  }
-  return releases;
+  };
+  await Promise.all(Array.from({ length: Math.min(RELEASE_VIEWS_AT_ONCE, tags.length) }, viewNext));
+  return viewed.filter((release): release is ListedRelease => release !== undefined);
 }
 
 function printRelease(release: ListedRelease, body?: string): void {
@@ -678,27 +690,27 @@ export function withoutLocalGitEnv(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
  * A hook or a filter of the clone would run in the worktree, on PR content.
  * A husky hook can install the packages the PR names, and git-lfs takes its server URL from the PR's .lfsconfig.
  * core.hooksPath does not turn off a hook defined in config (`hook.<name>.command`).
+ * An include can apply to the git directory of `worktree` and not to the clone's, so both are read.
  */
 export async function untrustedTreeGitConfig(
   gitPath: string,
   root: string,
   env: NodeJS.ProcessEnv = withoutLocalGitEnv(process.env),
+  worktree?: string,
 ): Promise<GitConfigEntry[]> {
-  const listed = await run(
-    gitPath,
-    ["config", "--name-only", "--get-regexp", "^(hook|filter)\\."],
-    {
-      cwd: root,
-      env,
-      check: false,
-    },
-  );
   const hooks = new Set<string>();
   const filters = new Set<string>();
-  for (const key of listed.stdout.split("\n")) {
-    const match = /^(hook|filter)\.(.+)\.[^.]+$/.exec(key.trim());
-    if (match) {
-      (match[1] === "hook" ? hooks : filters).add(match[2]!);
+  for (const cwd of worktree ? [root, worktree] : [root]) {
+    const listed = await run(
+      gitPath,
+      ["config", "--name-only", "--get-regexp", "^(hook|filter)\\."],
+      { cwd, env, check: false },
+    );
+    for (const key of listed.stdout.split("\n")) {
+      const match = /^(hook|filter)\.(.+)\.[^.]+$/.exec(key.trim());
+      if (match) {
+        (match[1] === "hook" ? hooks : filters).add(match[2]!);
+      }
     }
   }
   const entries: GitConfigEntry[] = [
@@ -707,6 +719,10 @@ export async function untrustedTreeGitConfig(
     // Git then writes a symlink as a plain file, so no link can point outside the worktree.
     // Removing the links once would not hold: a later `git restore` puts them back.
     ["core.symlinks", "false"],
+    // A directory of the PR can look like a bare repository, and git inside it would use the PR's config.
+    ["safe.bareRepository", "explicit"],
+    // Git gives a new worktree the sparse patterns of the clone, and most of the commit would be missing.
+    ["core.sparseCheckout", "false"],
   ];
   for (const name of hooks) {
     entries.push([`hook.${name}.enabled`, "false"]);
@@ -800,6 +816,7 @@ export async function removeDeadAttachDirs(tmpRoot: string): Promise<string[]> {
 /**
  * Remove worktrees whose temp directory is gone, after an attach that was killed.
  * removeDeadAttachDirs deletes such a directory, and git then reports its worktree as prunable.
+ * A `git worktree add` that was killed leaves its entry locked, and git never reports that one.
  * Only attach's own, so a worktree of the developer on a drive that is not mounted stays.
  */
 async function removeStaleCheckouts(
@@ -822,8 +839,16 @@ async function removeStaleCheckouts(
   for (const field of listed.stdout.split("\0")) {
     if (field.startsWith("worktree ")) {
       current = field.slice("worktree ".length);
-    } else if (field.startsWith("prunable") && current && isOurs(current)) {
-      await run(gitPath, ["worktree", "remove", "--force", current], {
+      continue;
+    }
+    if (!current || !isOurs(current)) {
+      continue;
+    }
+    // An attach that is running still has its temp directory.
+    const killedAdd = field === "locked initializing" && !existsSync(path.dirname(current));
+    if (field.startsWith("prunable") || killedAdd) {
+      // The second --force removes an entry that is locked.
+      await run(gitPath, ["worktree", "remove", "--force", "--force", current], {
         cwd: root,
         env,
         check: false,
@@ -850,10 +875,12 @@ export async function checkoutRecordedCommit(input: {
   // Git reads attributes from this tree and not from the worktree.
   // It is empty, so the PR's .gitattributes cannot select a filter or a diff driver of the clone.
   const emptyTree = await inRoot(["hash-object", "-t", "tree", "/dev/null"]);
-  const env = withGitConfig(
-    { ...base, GIT_ATTR_SOURCE: emptyTree },
-    await untrustedTreeGitConfig(gitPath, input.root, base),
-  );
+  const guarded = async (worktree?: string): Promise<NodeJS.ProcessEnv> =>
+    withGitConfig(
+      { ...base, GIT_ATTR_SOURCE: emptyTree },
+      await untrustedTreeGitConfig(gitPath, input.root, base, worktree),
+    );
+  const env = await guarded();
   const have = await run(gitPath, ["cat-file", "-e", `${input.sha}^{commit}`], {
     cwd: input.root,
     env,
@@ -892,10 +919,14 @@ export async function checkoutRecordedCommit(input: {
     forget: runAtExit(() => dropCheckoutSync(checkout), { hangup: true }),
   };
   try {
+    // With `input`, run() stops git on a signal, so git writes no file after the exit cleanup.
     await run(gitPath, ["worktree", "add", "--detach", checkout.path, input.sha], {
       cwd: input.root,
       env,
+      input: "",
     });
+    // A hook that only the worktree's config defines did not run in the add, and must not run later.
+    checkout.env = await guarded(checkout.path);
   } catch (error) {
     await removeCheckout(input.root, checkout);
     throw error;
