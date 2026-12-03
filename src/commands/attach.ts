@@ -38,7 +38,7 @@ import {
   unzipEntries,
 } from "../core/session-archive.js";
 import type { ListedRelease, SessionIndexPass } from "../core/session-archive.js";
-import { errorMessage } from "../core/util.js";
+import { errorMessage, mapWithLimit } from "../core/util.js";
 
 const USAGE = `ecr attach — reopen a finished review
 
@@ -173,25 +173,18 @@ async function listReleases(
     .filter((tag) => tag && keep(tag));
   // A pull request with many pushes has many archives, and one request after another is slow.
   const viewed: (ListedRelease | undefined)[] = Array.from({ length: tags.length });
-  let next = 0;
-  const viewNext = async (): Promise<void> => {
-    while (next < tags.length) {
-      const at = next++;
-      const tag = tags[at]!;
-      const view = await run(
-        gh,
-        ["release", "view", tag, "--repo", store, "--json", "publishedAt"],
-        { cwd, check: false },
-      );
-      // A tag can outlive its release.
-      if (view.code !== 0) {
-        continue;
-      }
-      const { publishedAt } = JSON.parse(view.stdout) as { publishedAt?: string };
-      viewed[at] = { tag, publishedAt: publishedAt ?? "" };
+  await mapWithLimit(tags, RELEASE_VIEWS_AT_ONCE, async (tag, at) => {
+    const view = await run(gh, ["release", "view", tag, "--repo", store, "--json", "publishedAt"], {
+      cwd,
+      check: false,
+    });
+    // A tag can outlive its release.
+    if (view.code !== 0) {
+      return;
     }
-  };
-  await Promise.all(Array.from({ length: Math.min(RELEASE_VIEWS_AT_ONCE, tags.length) }, viewNext));
+    const { publishedAt } = JSON.parse(view.stdout) as { publishedAt?: string };
+    viewed[at] = { tag, publishedAt: publishedAt ?? "" };
+  });
   return viewed.filter((release): release is ListedRelease => release !== undefined);
 }
 
