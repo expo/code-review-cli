@@ -1405,6 +1405,70 @@ describe("Attaching to a stored review", () => {
     }
   });
 
+  test("should turn off tools in an include whose condition does not match", async () => {
+    const { home, clone } = await makeCloneMissingHead();
+    try {
+      await writeFile(
+        path.join(clone, "side.gitconfig"),
+        '[hook "probe"]\n\tcommand = true\n[filter "probe"]\n\tsmudge = cat\n[diff]\n\texternal = difft\n[include]\n\tpath = nested.gitconfig\n',
+      );
+      await writeFile(
+        path.join(clone, "nested.gitconfig"),
+        '[hook "nested"]\n\tcommand = true\n[diff "probe"]\n\ttextconv = cat\n',
+      );
+      // Relative to .git/config, so this is the clone's side.gitconfig, and the condition is false on main.
+      await gitIn(clone, ["config", "includeIf.onbranch:side.path", "../side.gitconfig"]);
+      const entries = new Map(await untrustedTreeGitConfig("git", clone));
+      expect(entries.get("hook.probe.enabled")).toBe("false");
+      expect(entries.get("hook.nested.enabled")).toBe("false");
+      expect(entries.get("filter.probe.smudge")).toBe("");
+      expect(entries.get("diff.external")).toContain("Add --no-ext-diff.");
+      expect(entries.get("diff.probe.textconv")).toContain("Add --no-textconv.");
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  test("should ignore an include that names a missing file", async () => {
+    const { home, clone } = await makeCloneMissingHead();
+    try {
+      await gitIn(clone, ["config", "includeIf.onbranch:side.path", "missing.gitconfig"]);
+      const entries = await untrustedTreeGitConfig("git", clone);
+      expect(entries).toContainEqual(["core.hooksPath", "/dev/null"]);
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  test("should not run a hook from an include that matches only after a later checkout", async () => {
+    const { home, clone, sha } = await makeCloneMissingHead();
+    try {
+      const hookRan = path.join(home, "branch-hook-ran");
+      await writeFile(
+        path.join(clone, "side.gitconfig"),
+        `[hook "probe"]\n\tevent = post-checkout\n\tcommand = touch ${JSON.stringify(hookRan)}\n`,
+      );
+      await gitIn(clone, ["config", "includeIf.onbranch:side.path", "../side.gitconfig"]);
+      const dir = path.join(home, "attach");
+      await mkdir(dir);
+      const checkout = await checkoutRecordedCommit({ root: clone, dir, sha });
+      await gitIn(clone, ["branch", "side", sha]);
+      // The first switch reads config while detached, so the include is not active yet.
+      // The next checkout is on the branch, and that is when the hook would run.
+      await run("git", ["switch", "-q", "side"], { cwd: checkout.path, env: checkout.env });
+      await run("git", ["checkout", "-q", "-f", "HEAD"], { cwd: checkout.path, env: checkout.env });
+      expect(existsSync(hookRan)).toBe(false);
+      await run("git", ["checkout", "-q", "-f", "HEAD"], {
+        cwd: checkout.path,
+        env: ownGitConfigOnly({}),
+      });
+      expect(existsSync(hookRan)).toBe(true);
+      await removeCheckout(clone, checkout);
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
   test("should turn off a hook that only the config of the worktree defines", async () => {
     const { home, clone, sha } = await makeCloneMissingHead();
     try {
@@ -1509,9 +1573,56 @@ describe("Attaching to a stored review", () => {
       await fake.file(HEAD_A, "100", "2026-01-01T00:00:00Z");
       const sameStart = `${"a".repeat(39)}b`;
       const { code, stderr } = await runAttach(fake, fake.outside, ["--sha", sameStart]);
+      expect(stderr).toContain(`records commit ${HEAD_A}, which is not ${sameStart}.`);
+      expect(stderr).not.toContain("filed under");
+      expect(code).toBe(2);
+      expect(await fake.started()).toBeNull();
+    } finally {
+      await rm(fake.home, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  test("should open the older archive when only it records --sha", async () => {
+    const fake = await makeFakeStore();
+    try {
+      const sameStart = `${"a".repeat(39)}b`;
+      const older = await fake.file(sameStart, "100", "2026-01-01T00:00:00Z");
+      await fake.file(HEAD_A, "200", "2026-01-02T00:00:00Z");
+      const { code, stderr } = await runAttach(fake, fake.outside, ["--sha", sameStart]);
+      expect(stderr).toContain(`attach: opening ${older}, a review of ${sameStart}.`);
+      expect(stderr).not.toContain(`a review of ${HEAD_A}.`);
+      expect(code).toBe(0);
+    } finally {
+      await rm(fake.home, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  test("should name the newest archive when no full commit matches --sha", async () => {
+    const fake = await makeFakeStore();
+    try {
+      const wanted = `${"a".repeat(39)}b`;
+      const other = `${"a".repeat(39)}c`;
+      await fake.file(HEAD_A, "100", "2026-01-01T00:00:00Z");
+      const newest = await fake.file(other, "200", "2026-01-02T00:00:00Z");
+      const { code, stderr } = await runAttach(fake, fake.outside, ["--sha", wanted]);
       expect(stderr).toContain(
-        `records commit ${HEAD_A}, which is not the head it is filed under.`,
+        `No archive at ${wanted.slice(0, 12)} records ${wanted}. The newest, ${newest}, records ${other}.`,
       );
+      expect(code).toBe(2);
+      expect(await fake.started()).toBeNull();
+    } finally {
+      await rm(fake.home, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  test("should stop on a mismatched tag before an older archive that matches --sha", async () => {
+    const fake = await makeFakeStore();
+    try {
+      const sameStart = `${"a".repeat(39)}b`;
+      await fake.file(sameStart, "100", "2026-01-01T00:00:00Z");
+      await fake.file(HEAD_A, "200", "2026-01-02T00:00:00Z", HEAD_B);
+      const { code, stderr } = await runAttach(fake, fake.outside, ["--sha", sameStart]);
+      expect(stderr).toContain("which is not the head it is filed under.");
       expect(code).toBe(2);
       expect(await fake.started()).toBeNull();
     } finally {

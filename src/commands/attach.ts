@@ -2,7 +2,7 @@
 import { randomBytes } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 
 import {
@@ -687,12 +687,137 @@ const EXTERNAL_DIFF_OFF =
 const TEXTCONV_OFF =
   "echo 'ecr attach: the textconv program is off in this worktree. Add --no-textconv.' >&2; false";
 
+/** How many included config files one checkout will open. A longer chain stops the checkout. */
+const INCLUDED_CONFIG_LIMIT = 32;
+const CONFIG_KEY_PATTERN = "^(hook|filter|diff|include(if)?)\\.";
+
+interface GitConfigRecord {
+  origin: string;
+  key: string;
+  value: string;
+}
+
+/**
+ * `git config --null --show-origin` writes `origin NUL key LF value NUL`.
+ * A value can contain spaces, so the NUL is the record boundary.
+ */
+function parseNullConfig(stdout: string): GitConfigRecord[] {
+  if (!stdout) {
+    return [];
+  }
+  const parts = stdout.split("\0");
+  if (parts.at(-1) === "") {
+    parts.pop();
+  }
+  if (parts.length % 2 !== 0) {
+    throw new Error("git config returned a record attach could not read.");
+  }
+  const records: GitConfigRecord[] = [];
+  for (let i = 0; i < parts.length; i += 2) {
+    const origin = parts[i]!;
+    const body = parts[i + 1]!;
+    const split = body.indexOf("\n");
+    if (split < 0) {
+      throw new Error("git config returned a record attach could not read.");
+    }
+    records.push({ origin, key: body.slice(0, split), value: body.slice(split + 1) });
+  }
+  return records;
+}
+
+/** The config file `origin` names. A relative `file:` path is resolved from `cwd`. */
+function configFile(origin: string, cwd: string): string {
+  if (!origin.startsWith("file:") || origin.length === "file:".length) {
+    throw new Error(`A git config include comes from ${origin}, which attach cannot read.`);
+  }
+  return path.resolve(cwd, origin.slice("file:".length));
+}
+
+/**
+ * An include path is relative to the file that contains it.
+ * `~` is this user.
+ * `~someone` is left unresolved, and the checkout stops.
+ */
+function resolveIncludePath(configFilePath: string, value: string): string {
+  const spec = value.trim();
+  if (!spec) {
+    throw new Error("A git config include has an empty path.");
+  }
+  if (spec === "~") {
+    return homedir();
+  }
+  if (spec.startsWith("~/")) {
+    return path.join(homedir(), spec.slice(2));
+  }
+  if (spec.startsWith("~")) {
+    throw new Error(`The git config include ${spec} names another user. Attach cannot read it.`);
+  }
+  return path.resolve(path.dirname(configFilePath), spec);
+}
+
+function isIncludePath(key: string): boolean {
+  const lower = key.toLowerCase();
+  return lower === "include.path" || (lower.startsWith("includeif.") && lower.endsWith(".path"));
+}
+
+function takeToolKey(
+  key: string,
+  hooks: Set<string>,
+  filters: Set<string>,
+  diffTools: Map<string, string>,
+): void {
+  const match = /^(hook|filter)\.(.+)\.[^.]+$/i.exec(key);
+  if (match) {
+    (match[1]!.toLowerCase() === "hook" ? hooks : filters).add(match[2]!.toLowerCase());
+    return;
+  }
+  const lower = key.toLowerCase();
+  if (lower === "diff.external" || /^diff\..+\.command$/.test(lower)) {
+    diffTools.set(lower, EXTERNAL_DIFF_OFF);
+    return;
+  }
+  if (/^diff\..+\.textconv$/.test(lower)) {
+    diffTools.set(lower, TEXTCONV_OFF);
+  }
+}
+
+/**
+ * Keys from the effective config, or from one file when `file` is set.
+ * `--file` does not expand includes, which is what the caller walks itself.
+ * Exit 1 means no key matched.
+ */
+async function readGitConfig(
+  gitPath: string,
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  file?: string,
+): Promise<GitConfigRecord[]> {
+  const args = ["config", "--null", "--show-origin", "--get-regexp", CONFIG_KEY_PATTERN];
+  if (file) {
+    args.splice(1, 0, "--file", file);
+  }
+  const listed = await run(gitPath, args, { cwd, env, check: false, timeout: 10_000 });
+  if (listed.timedOut || (listed.code !== 0 && listed.code !== 1)) {
+    const where = file ? `include ${file}` : "of this clone";
+    const detail = listed.timedOut ? "The read timed out." : listed.stderr.trim();
+    throw new Error(
+      `Could not read the git config ${where}. Attach cannot tell which hooks it defines.${
+        detail ? ` ${detail}` : ""
+      }`,
+    );
+  }
+  return parseNullConfig(listed.stdout);
+}
+
 /**
  * Config that keeps this clone's own tooling off PR content.
  * A hook, a filter, or a diff tool of the clone would run in the worktree, on PR content.
  * A husky hook can install the packages the PR names, and git-lfs takes its server URL from the PR's .lfsconfig.
  * core.hooksPath does not turn off a hook defined in config (`hook.<name>.command`).
  * An include can apply to the git directory of `worktree` and not to the clone's, so both are read.
+ * An includeIf whose condition is false is still named in that config.
+ * A later checkout can make it apply, so its file is read too.
+ * A relative path is resolved from the file that contains the include.
  */
 export async function untrustedTreeGitConfig(
   gitPath: string,
@@ -703,23 +828,57 @@ export async function untrustedTreeGitConfig(
   const hooks = new Set<string>();
   const filters = new Set<string>();
   const diffTools = new Map<string, string>();
-  for (const cwd of worktree ? [root, worktree] : [root]) {
-    const listed = await run(
-      gitPath,
-      ["config", "--name-only", "--get-regexp", "^(hook|filter|diff)\\."],
-      { cwd, env, check: false },
-    );
-    for (const line of listed.stdout.split("\n")) {
-      const key = line.trim();
-      const match = /^(hook|filter)\.(.+)\.[^.]+$/.exec(key);
-      if (match) {
-        (match[1] === "hook" ? hooks : filters).add(match[2]!);
-      } else if (key === "diff.external" || /^diff\..+\.command$/.test(key)) {
-        diffTools.set(key, EXTERNAL_DIFF_OFF);
-      } else if (/^diff\..+\.textconv$/.test(key)) {
-        diffTools.set(key, TEXTCONV_OFF);
+  const pending: string[] = [];
+  const queued = new Set<string>();
+  const seen = new Set<string>();
+
+  const absorb = (records: GitConfigRecord[], cwd: string): void => {
+    for (const record of records) {
+      if (!isIncludePath(record.key)) {
+        takeToolKey(record.key, hooks, filters, diffTools);
+        continue;
       }
+      const included = resolveIncludePath(configFile(record.origin, cwd), record.value);
+      const key = path.normalize(included);
+      if (queued.has(key)) {
+        continue;
+      }
+      queued.add(key);
+      pending.push(included);
     }
+  };
+
+  for (const cwd of worktree ? [root, worktree] : [root]) {
+    absorb(await readGitConfig(gitPath, cwd, env), cwd);
+  }
+
+  let reads = 0;
+  while (pending.length > 0) {
+    const included = pending.pop()!;
+    let real: string;
+    try {
+      real = await realpath(included);
+    } catch (error) {
+      // Git ignores a missing include.
+      // Anything else may be a file we failed to open, and it can still name a hook.
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        continue;
+      }
+      throw new Error(
+        `Could not read the git config include ${included}. Attach cannot tell which hooks it defines.`,
+      );
+    }
+    if (seen.has(real)) {
+      continue;
+    }
+    seen.add(real);
+    reads += 1;
+    if (reads > INCLUDED_CONFIG_LIMIT) {
+      throw new Error(
+        "The git config include chain is too long. Attach cannot tell which hooks it defines.",
+      );
+    }
+    absorb(await readGitConfig(gitPath, root, env, real), root);
   }
   const entries: GitConfigEntry[] = [
     ["core.hooksPath", "/dev/null"],
@@ -1098,10 +1257,69 @@ export async function attachCommand(argv: string[]): Promise<void> {
       }
       return;
     }
+    if (open.sha) {
+      await openRecordedSha(matches, open);
+      return;
+    }
     await openRelease(newest.tag, open);
   } catch (error) {
     fail(`attach: ${errorMessage(error)}`);
   }
+}
+
+/**
+ * The tag's 12 digits match, and the index records a different full commit than `--sha`.
+ * The caller tries the next archive under that prefix.
+ * A tag that does not match its own index is a different error, and it stops.
+ */
+class ArchiveShaMismatch extends Error {
+  constructor(
+    readonly tag: string,
+    readonly recorded: string,
+    readonly requested: string,
+  ) {
+    super(`The archive under ${tag} records commit ${recorded}, which is not ${requested}.`);
+    this.name = "ArchiveShaMismatch";
+  }
+}
+
+/**
+ * Open the newest archive under the `--sha` prefix whose full commit is `--sha`.
+ * A newer archive that only shares the first 12 digits is skipped.
+ */
+async function openRecordedSha(
+  matches: ListedRelease[],
+  open: {
+    store: string;
+    cwd: string;
+    sha: string | undefined;
+    checkoutRoot: string | null;
+    agent: string | undefined;
+    session: string | undefined;
+  },
+): Promise<void> {
+  const skipped: ArchiveShaMismatch[] = [];
+  for (const match of matches) {
+    try {
+      await openRelease(match.tag, open);
+      return;
+    } catch (error) {
+      if (!(error instanceof ArchiveShaMismatch)) {
+        throw error;
+      }
+      skipped.push(error);
+    }
+  }
+  const newest = skipped[0];
+  if (!newest) {
+    throw new Error("No session archive matched.");
+  }
+  if (skipped.length === 1) {
+    throw newest;
+  }
+  throw new Error(
+    `No archive at ${newest.requested.slice(0, 12)} records ${newest.requested}. The newest, ${newest.tag}, records ${newest.recorded}.`,
+  );
 }
 
 async function openRelease(
@@ -1149,10 +1367,13 @@ async function openRelease(
     }
     const index = parseSessionIndex(readIndex().toString("utf8"));
     const recorded = index.headSha.toLowerCase();
-    if (sessionTagHead(tag) !== recorded.slice(0, 12) || (open.sha && open.sha !== recorded)) {
+    if (sessionTagHead(tag) !== recorded.slice(0, 12)) {
       throw new Error(
         `The archive under ${tag} records commit ${recorded}, which is not the head it is filed under.`,
       );
+    }
+    if (open.sha && open.sha !== recorded) {
+      throw new ArchiveShaMismatch(tag, recorded, open.sha);
     }
     const pass = pickPass(index.passes, open.agent, open.session);
     const readExport = entries.get(pass.file);
