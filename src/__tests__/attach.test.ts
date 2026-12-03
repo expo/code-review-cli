@@ -152,6 +152,14 @@ async function makeCloneMissingHead(
   return { home, clone, sha };
 }
 
+/** The environment without the git config of this machine, so a test sees only its own diff tools. */
+function ownGitConfigOnly(extra: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  return { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", ...extra };
+}
+
+const hasGitLfs = (await run("git", ["lfs", "version"], { check: false })).code === 0;
+const PR_LFS_URL = "http://127.0.0.1:9/pr-lfs";
+
 /** The PID of a process that has ended. */
 async function endedPid(): Promise<number> {
   const child = spawnPiped("git", ["--version"]);
@@ -1088,6 +1096,156 @@ describe("Attaching to a stored review", () => {
       await rm(home, { recursive: true, force: true });
     }
   });
+
+  test("should drop the diff tool that GIT_EXTERNAL_DIFF names", () => {
+    const env = withGitConfig({ PATH: "/usr/bin", GIT_EXTERNAL_DIFF: "difft" }, []);
+    expect(env.PATH).toBe("/usr/bin");
+    expect(env.GIT_EXTERNAL_DIFF).toBeUndefined();
+    expect(env.GIT_ATTR_NOSYSTEM).toBe("1");
+  });
+
+  test("should replace every diff tool the clone defines in config", async () => {
+    const { home, clone } = await makeCloneMissingHead();
+    try {
+      await gitIn(clone, ["config", "diff.external", "difft"]);
+      await gitIn(clone, ["config", "diff.probe.command", "difft"]);
+      await gitIn(clone, ["config", "diff.probe.textconv", "cat"]);
+      await gitIn(clone, ["config", "diff.probe.xfuncname", "^fn"]);
+      const entries = new Map(await untrustedTreeGitConfig("git", clone));
+      expect(entries.get("diff.external")).toContain("Add --no-ext-diff.");
+      expect(entries.get("diff.probe.command")).toContain("Add --no-ext-diff.");
+      expect(entries.get("diff.probe.textconv")).toContain("Add --no-textconv.");
+      expect(entries.has("diff.probe.xfuncname")).toBe(false);
+      expect(entries.get("core.attributesFile")).toBe("/dev/null");
+      expect(entries.get("lfs.url")).toBe("file:///dev/null");
+      expect(entries.get("lfs.pushurl")).toBe("file:///dev/null");
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  test("should show the diff of git when GIT_EXTERNAL_DIFF names a tool", async () => {
+    const { home, clone, sha } = await makeCloneMissingHead();
+    try {
+      const toolRan = path.join(home, "diff-tool-ran");
+      const dir = path.join(home, "attach");
+      await mkdir(dir);
+      const checkout = await checkoutRecordedCommit({
+        root: clone,
+        dir,
+        sha,
+        env: ownGitConfigOnly({ GIT_EXTERNAL_DIFF: `touch ${toolRan}; true` }),
+      });
+      const shown = await run("git", ["diff", "HEAD~1", "HEAD"], {
+        cwd: checkout.path,
+        env: checkout.env,
+      });
+      expect(shown.stdout).toContain("+from the pull request");
+      expect(existsSync(toolRan)).toBe(false);
+      await removeCheckout(clone, checkout);
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  test("should stop git diff instead of running the external diff tool of the clone", async () => {
+    const { home, clone, sha } = await makeCloneMissingHead();
+    try {
+      const toolRan = path.join(home, "diff-tool-ran");
+      await gitIn(clone, ["config", "diff.external", `touch ${toolRan}; true`]);
+      const dir = path.join(home, "attach");
+      await mkdir(dir);
+      const checkout = await checkoutRecordedCommit({ root: clone, dir, sha });
+      const inCheckout = { cwd: checkout.path, env: checkout.env, check: false };
+      const stopped = await run("git", ["diff", "HEAD~1", "HEAD"], inCheckout);
+      expect(stopped.code).not.toBe(0);
+      expect(stopped.stderr).toContain("Add --no-ext-diff.");
+      expect(existsSync(toolRan)).toBe(false);
+      const shown = await run("git", ["diff", "--no-ext-diff", "HEAD~1", "HEAD"], inCheckout);
+      expect(shown.stdout).toContain("+from the pull request");
+      await removeCheckout(clone, checkout);
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  test("should not select a diff driver from the attributes file of the developer", async () => {
+    const { home, clone, sha } = await makeCloneMissingHead();
+    try {
+      const textconvRan = path.join(home, "textconv-ran");
+      const attributes = path.join(home, "attributes");
+      await writeFile(attributes, "*.txt diff=probe\n");
+      await gitIn(clone, ["config", "core.attributesFile", attributes]);
+      await gitIn(clone, [
+        "config",
+        "diff.probe.textconv",
+        `sh -c 'touch ${textconvRan}; cat "$0"'`,
+      ]);
+      const dir = path.join(home, "attach");
+      await mkdir(dir);
+      const checkout = await checkoutRecordedCommit({ root: clone, dir, sha });
+      // A driver that is still selected stops git, so this output shows that none is.
+      const shown = await run("git", ["show", "HEAD", "--", "pr.txt"], {
+        cwd: checkout.path,
+        env: checkout.env,
+      });
+      expect(shown.stdout).toContain("+from the pull request");
+      expect(existsSync(textconvRan)).toBe(false);
+      await removeCheckout(clone, checkout);
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  test("should stop git instead of running a diff driver that .git/info/attributes selects", async () => {
+    const { home, clone, sha } = await makeCloneMissingHead();
+    try {
+      const driverRan = path.join(home, "driver-ran");
+      await mkdir(path.join(clone, ".git", "info"), { recursive: true });
+      await writeFile(path.join(clone, ".git", "info", "attributes"), "*.txt diff=probe\n");
+      await gitIn(clone, ["config", "diff.probe.command", `touch ${driverRan}; true`]);
+      await gitIn(clone, ["config", "diff.probe.textconv", `sh -c 'touch ${driverRan}; cat "$0"'`]);
+      const dir = path.join(home, "attach");
+      await mkdir(dir);
+      const checkout = await checkoutRecordedCommit({ root: clone, dir, sha });
+      const inCheckout = { cwd: checkout.path, env: checkout.env, check: false };
+      const diffed = await run("git", ["diff", "HEAD~1", "HEAD"], inCheckout);
+      expect(diffed.code).not.toBe(0);
+      expect(diffed.stderr).toContain("Add --no-ext-diff.");
+      const shown = await run("git", ["show", "HEAD"], inCheckout);
+      expect(shown.code).not.toBe(0);
+      expect(shown.stderr).toContain("Add --no-textconv.");
+      expect(existsSync(driverRan)).toBe(false);
+      const plain = await run("git", ["show", "--no-textconv", "HEAD"], inCheckout);
+      expect(plain.stdout).toContain("+from the pull request");
+      await removeCheckout(clone, checkout);
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  test.skipIf(!hasGitLfs)(
+    "should keep git-lfs off the server that the pull request names",
+    async () => {
+      const { home, clone, sha } = await makeCloneMissingHead(async (origin) => {
+        await writeFile(
+          path.join(origin, ".lfsconfig"),
+          `[lfs]\n\turl = ${PR_LFS_URL}\n[remote "origin"]\n\tlfsurl = ${PR_LFS_URL}\n`,
+        );
+      });
+      try {
+        const dir = path.join(home, "attach");
+        await mkdir(dir);
+        const checkout = await checkoutRecordedCommit({ root: clone, dir, sha });
+        const lfs = await run("git", ["lfs", "env"], { cwd: checkout.path, env: checkout.env });
+        expect(lfs.stdout).toContain("Endpoint=file:///dev/null");
+        expect(lfs.stdout).not.toContain(PR_LFS_URL);
+        await removeCheckout(clone, checkout);
+      } finally {
+        await rm(home, { recursive: true, force: true });
+      }
+    },
+  );
 
   test("should check out a symlink as a plain file, also after a later git command", async () => {
     const { home, clone, sha } = await makeCloneMissingHead(async (origin, root) => {

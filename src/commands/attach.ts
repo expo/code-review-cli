@@ -61,12 +61,12 @@ has its own id, such as 123-2. --list prints matches and does not download.
 By default the pass opens in an empty temporary directory. It sees the stored
 transcript, and no code. The pull request can come from a fork, so its code is
 put on disk only when you ask. --checkout fetches the reviewed commit and adds
-it as a temporary detached worktree of this clone. The hooks and filters of the
-clone do not run in it, also for git commands in the session. The pull request
-cannot select a diff driver. A diff tool that your own git config selects still
-runs. The symlinks of the commit are plain files. The worktree is removed when
-attach ends. The fetched commit stays in the object store of the clone. Your
-own branch and files stay as they are.
+it as a temporary detached worktree of this clone. The hooks, filters, and diff
+tools of the clone do not run in it, also for git commands in the session. When
+git cannot turn a diff tool off, it stops and names the flag to add. git-lfs
+downloads nothing in it. The symlinks of the commit are plain files. The
+worktree is removed when attach ends. The fetched commit stays in the object
+store of the clone. Your own branch and files stay as they are.
 
 --agent picks a pass. The default is the first reviewer pass. --session picks
 one pass by its session id, for a second chunk or the same agent in another
@@ -686,8 +686,17 @@ export function withoutLocalGitEnv(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 }
 
 /**
+ * Git has no value that turns a diff tool off, and an empty one fails with no reason given.
+ * These stop git too, and name the flag that shows the diff.
+ */
+const EXTERNAL_DIFF_OFF =
+  "echo 'ecr attach: the external diff tool is off in this worktree. Add --no-ext-diff.' >&2; false";
+const TEXTCONV_OFF =
+  "echo 'ecr attach: the textconv program is off in this worktree. Add --no-textconv.' >&2; false";
+
+/**
  * Config that keeps this clone's own tooling off PR content.
- * A hook or a filter of the clone would run in the worktree, on PR content.
+ * A hook, a filter, or a diff tool of the clone would run in the worktree, on PR content.
  * A husky hook can install the packages the PR names, and git-lfs takes its server URL from the PR's .lfsconfig.
  * core.hooksPath does not turn off a hook defined in config (`hook.<name>.command`).
  * An include can apply to the git directory of `worktree` and not to the clone's, so both are read.
@@ -700,16 +709,22 @@ export async function untrustedTreeGitConfig(
 ): Promise<GitConfigEntry[]> {
   const hooks = new Set<string>();
   const filters = new Set<string>();
+  const diffTools = new Map<string, string>();
   for (const cwd of worktree ? [root, worktree] : [root]) {
     const listed = await run(
       gitPath,
-      ["config", "--name-only", "--get-regexp", "^(hook|filter)\\."],
+      ["config", "--name-only", "--get-regexp", "^(hook|filter|diff)\\."],
       { cwd, env, check: false },
     );
-    for (const key of listed.stdout.split("\n")) {
-      const match = /^(hook|filter)\.(.+)\.[^.]+$/.exec(key.trim());
+    for (const line of listed.stdout.split("\n")) {
+      const key = line.trim();
+      const match = /^(hook|filter)\.(.+)\.[^.]+$/.exec(key);
       if (match) {
         (match[1] === "hook" ? hooks : filters).add(match[2]!);
+      } else if (key === "diff.external" || /^diff\..+\.command$/.test(key)) {
+        diffTools.set(key, EXTERNAL_DIFF_OFF);
+      } else if (/^diff\..+\.textconv$/.test(key)) {
+        diffTools.set(key, TEXTCONV_OFF);
       }
     }
   }
@@ -723,6 +738,13 @@ export async function untrustedTreeGitConfig(
     ["safe.bareRepository", "explicit"],
     // Git gives a new worktree the sparse patterns of the clone, and most of the commit would be missing.
     ["core.sparseCheckout", "false"],
+    // The developer's global attributes file can select a diff driver, as the PR's .gitattributes can.
+    ["core.attributesFile", "/dev/null"],
+    // Git config wins over the PR's .lfsconfig.
+    // A file URL that is not a directory makes git-lfs fail before it sends a request.
+    ["lfs.url", "file:///dev/null"],
+    ["lfs.pushurl", "file:///dev/null"],
+    ...diffTools,
   ];
   for (const name of hooks) {
     entries.push([`hook.${name}.enabled`, "false"]);
@@ -746,7 +768,13 @@ export function withGitConfig(
   base: NodeJS.ProcessEnv,
   entries: GitConfigEntry[],
 ): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...withoutLocalGitEnv(base), GIT_LFS_SKIP_SMUDGE: "1" };
+  const env: NodeJS.ProcessEnv = {
+    ...withoutLocalGitEnv(base),
+    GIT_LFS_SKIP_SMUDGE: "1",
+    GIT_ATTR_NOSYSTEM: "1",
+  };
+  // It names a diff tool, and git uses it before diff.external.
+  delete env.GIT_EXTERNAL_DIFF;
   const existing = Number(base.GIT_CONFIG_COUNT ?? "0");
   let count = Number.isInteger(existing) && existing > 0 ? existing : 0;
   for (const [key, value] of entries) {
