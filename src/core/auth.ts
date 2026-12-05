@@ -281,6 +281,60 @@ export function checkOauthTokenShape(
   return ok;
 }
 
+/**
+ * Why this entry is refused before the env value is read.
+ * setup-auth prints the same text and does not offer an export line.
+ * A missing credential is not one of these: that still has a setup step.
+ * Null when the entry can be satisfied by setting or minting a credential.
+ */
+export function authShapeRefusal(
+  entry: Pick<AuthConfigEntry, "mode" | "provider" | "tokenEnv" | "upstream">,
+): string | null {
+  const { mode, provider, tokenEnv, upstream } = entry;
+  if (!tokenEnv) {
+    return null;
+  }
+  if (FORBIDDEN_TOKEN_ENVS.has(tokenEnv)) {
+    return (
+      `auth.tokenEnv is "${tokenEnv}", a well-known non-provider secret; refusing to ` +
+      `forward it to the model provider (that would leak it). Point auth.tokenEnv at a ` +
+      `token minted for the provider instead.`
+    );
+  }
+
+  // A well-known provider key env may only feed THAT provider. The tokenEnv guard
+  // locks which env names are forwarded, but not where they go — without this, a
+  // PR-supplied auth entry could keep the locked name (e.g. OPENAI_API_KEY) and
+  // point its provider/upstream somewhere else, sending one provider's key to a
+  // different provider.
+  const keyOwner =
+    Object.entries(PROVIDER_KEY_ENV).find(([, envName]) => envName === tokenEnv)?.[0] ??
+    ANTHROPIC_TOKEN_ENVS[tokenEnv] ??
+    XAI_TOKEN_ENVS[tokenEnv] ??
+    CODEX_OAUTH_TOKEN_ENVS[tokenEnv];
+  // Only an api-key alias may borrow its upstream's key: an oauth entry is staged under `provider`.
+  // An xai alias gets the openai-compatible SDK and no host, so it cannot reach xAI at all.
+  const viaAlias = mode === "api-key" && keyOwner !== "xai" && keyOwner === upstream;
+  if (keyOwner && keyOwner !== provider && !viaAlias) {
+    return (
+      `auth for ${provider} names tokenEnv "${tokenEnv}", which is ${keyOwner}'s ` +
+      `well-known credential env — refusing to send one provider's credential to another. ` +
+      `Use a credential minted for ${provider}${upstream ? ` (upstream ${upstream})` : ""}, ` +
+      `or fix the provider/upstream mapping.`
+    );
+  }
+  // "api-key" is the schema default, so an xai entry that forgot `"mode": "oauth"` lands here.
+  // Refuse it before the access token is sent as an API key with no expiry check.
+  if (mode === "api-key" && XAI_TOKEN_ENVS[tokenEnv]) {
+    return (
+      `auth for ${provider} names tokenEnv "${tokenEnv}", the SuperGrok access token env, ` +
+      `but auth.mode is "api-key" (the default). Set "mode": "oauth" for ${provider}, ` +
+      `or point tokenEnv at an xAI API key (XAI_API_KEY).`
+    );
+  }
+  return null;
+}
+
 // @ref LLP 0003#credential-resolution-and-forwarding [implements] — two deny checks: FORBIDDEN_TOKEN_ENVS refuses well-known unrelated secrets; the cross-provider ownership guard refuses a non-anthropic entry naming an ANTHROPIC_TOKEN_ENVS var
 /**
  * Decide whether ONE configured credential is usable, WITHOUT mutating the
@@ -292,51 +346,9 @@ export function checkAuthEntry(
 ): AuthReadiness {
   const { mode, provider, tokenEnv, upstream } = entry;
 
-  if (tokenEnv && FORBIDDEN_TOKEN_ENVS.has(tokenEnv)) {
-    return {
-      ok: false,
-      detail:
-        `auth.tokenEnv is "${tokenEnv}", a well-known non-provider secret; refusing to ` +
-        `forward it to the model provider (that would leak it). Point auth.tokenEnv at a ` +
-        `token minted for the provider instead.`,
-    };
-  }
-
-  // A well-known provider key env may only feed THAT provider. The tokenEnv guard
-  // locks which env names are forwarded, but not where they go — without this, a
-  // PR-supplied auth entry could keep the locked name (e.g. OPENAI_API_KEY) and
-  // point its provider/upstream somewhere else, sending one provider's key to a
-  // different provider.
-  if (tokenEnv) {
-    const keyOwner =
-      Object.entries(PROVIDER_KEY_ENV).find(([, env]) => env === tokenEnv)?.[0] ??
-      ANTHROPIC_TOKEN_ENVS[tokenEnv] ??
-      XAI_TOKEN_ENVS[tokenEnv] ??
-      CODEX_OAUTH_TOKEN_ENVS[tokenEnv];
-    // Only an api-key alias may borrow its upstream's key: an oauth entry is staged under `provider`.
-    // An xai alias gets the openai-compatible SDK and no host, so it cannot reach xAI at all.
-    const viaAlias = mode === "api-key" && keyOwner !== "xai" && keyOwner === upstream;
-    if (keyOwner && keyOwner !== provider && !viaAlias) {
-      return {
-        ok: false,
-        detail:
-          `auth for ${provider} names tokenEnv "${tokenEnv}", which is ${keyOwner}'s ` +
-          `well-known credential env — refusing to send one provider's credential to another. ` +
-          `Use a credential minted for ${provider}${upstream ? ` (upstream ${upstream})` : ""}, ` +
-          `or fix the provider/upstream mapping.`,
-      };
-    }
-    // "api-key" is the schema default, so an xai entry that forgot `"mode": "oauth"` lands here.
-    // Refuse it before the access token is sent as an API key with no expiry check.
-    if (mode === "api-key" && XAI_TOKEN_ENVS[tokenEnv]) {
-      return {
-        ok: false,
-        detail:
-          `auth for ${provider} names tokenEnv "${tokenEnv}", the SuperGrok access token env, ` +
-          `but auth.mode is "api-key" (the default). Set "mode": "oauth" for ${provider}, ` +
-          `or point tokenEnv at an xAI API key (XAI_API_KEY).`,
-      };
-    }
+  const shapeRefusal = authShapeRefusal(entry);
+  if (shapeRefusal) {
+    return { ok: false, detail: shapeRefusal };
   }
 
   // anthropic is ALWAYS served by the Claude Code CLI (engine inferred from the

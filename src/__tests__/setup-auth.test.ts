@@ -8,6 +8,7 @@ import {
   opencodeLoginEnv,
   remainingLabel,
   superGrokTokenComplaint,
+  superGrokLoginExportError,
   SUPERGROK_LOGIN_ARGS,
 } from "../commands/setup-auth.js";
 
@@ -88,6 +89,41 @@ test("plan: xAI oauth is a SuperGrok login and an xAI API key stays manual", () 
     { provider: "xai", tokenEnv: "XAI_API_KEY", upstream: undefined },
   ]);
   expect(key.unsupported).toEqual([]);
+  expect(key.refused).toEqual([]);
+});
+
+test("plan: an api-key entry on the SuperGrok token env is refused, not a manual key", () => {
+  const plan = planFromAuth([
+    { provider: "xai", mode: "api-key", tokenEnv: "XAI_OAUTH_ACCESS_TOKEN" },
+  ]);
+  expect(plan.grokLogin).toBeUndefined();
+  expect(plan.manualKeys).toEqual([]);
+  expect(plan.refused.join("\n")).toContain('"mode": "oauth"');
+});
+
+test("plan: a non-xai entry that names an xAI credential is refused", () => {
+  const key = planFromAuth([{ provider: "openai", mode: "api-key", tokenEnv: "XAI_API_KEY" }]);
+  expect(key.manualKeys).toEqual([]);
+  expect(key.chatgptLogin).toBeUndefined();
+  expect(key.refused.join("\n")).toContain("xai's");
+
+  const alias = planFromAuth([
+    { provider: "openrouter", mode: "api-key", tokenEnv: "XAI_API_KEY", upstream: "xai" },
+  ]);
+  expect(alias.manualKeys).toEqual([]);
+  expect(alias.refused.join("\n")).toContain("xai's");
+
+  const oauth = planFromAuth([
+    { provider: "openai", mode: "oauth", tokenEnv: "XAI_OAUTH_ACCESS_TOKEN" },
+  ]);
+  expect(oauth.chatgptLogin).toBeUndefined();
+  expect(oauth.refused.join("\n")).toContain("xai's");
+});
+
+test("plan: a forbidden token env is refused instead of a success checkmark", () => {
+  const plan = planFromAuth([{ provider: "openai", mode: "api-key", tokenEnv: "GITHUB_TOKEN" }]);
+  expect(plan.manualKeys).toEqual([]);
+  expect(plan.refused[0]).toContain("GITHUB_TOKEN");
 });
 
 test("SuperGrok login args select the device method and skip the menus", () => {
@@ -126,6 +162,33 @@ test("a SuperGrok token is reused only when a review takes it without complaint"
   expect(superGrokTokenComplaint(superGrokJwt(60), env)).toContain("120 seconds");
   expect(superGrokTokenComplaint(superGrokJwt(90 * 60), env)).toContain("expires in");
   expect(superGrokTokenComplaint("x".repeat(80), env)).toContain("opaque");
+});
+
+test("a token just written by the SuperGrok login is exported only when a review accepts it", () => {
+  const env = "XAI_OAUTH_ACCESS_TOKEN";
+  const ready = {
+    token: superGrokJwt(5 * 3600),
+    expiresMs: Date.now() + 5 * 3600 * 1000,
+  };
+  expect(superGrokLoginExportError(ready, env)).toBeNull();
+  expect(superGrokLoginExportError(null, env)).toContain("no live SuperGrok");
+
+  const soon = {
+    token: superGrokJwt(60),
+    expiresMs: Date.now() + 60 * 1000,
+  };
+  const soonError = superGrokLoginExportError(soon, env);
+  expect(soonError).toContain("120 seconds");
+  expect(soonError).toContain("Nothing was exported");
+
+  const warning = {
+    token: superGrokJwt(90 * 60),
+    expiresMs: Date.now() + 90 * 60 * 1000,
+  };
+  expect(superGrokLoginExportError(warning, env)).toContain("expires in");
+
+  const opaque = { token: "x".repeat(80), expiresMs: Date.now() + 3600_000 };
+  expect(superGrokLoginExportError(opaque, env)).toContain("opaque");
 });
 
 test("the remaining label uses minutes under an hour", () => {

@@ -7,7 +7,7 @@ import readline from "node:readline/promises";
 
 import { hasConfig, loadReviewConfig } from "../config/load.js";
 import type { AuthConfigEntry } from "../config/schema.js";
-import { checkOauthTokenShape, jwtExpiryMs } from "../core/auth.js";
+import { authShapeRefusal, checkOauthTokenShape, jwtExpiryMs } from "../core/auth.js";
 import { claudeSubscriptionActive, resolveClaudeCli } from "../core/claude-code.js";
 import { resolveOpencodeCli } from "../core/opencode.js";
 import { errorMessage } from "../core/util.js";
@@ -54,24 +54,46 @@ export interface SetupPlan {
   manualKeys: Array<{ provider: string; tokenEnv: string; upstream?: string }>;
   /** oauth entries for providers we have no automated flow for. */
   unsupported: AuthConfigEntry[];
+  /**
+   * Entries a review refuses as written.
+   * Printed as the error. Never an export line or a success checkmark.
+   */
+  refused: string[];
 }
 
 export function planFromAuth(auth: AuthConfigEntry[], models: string[] = []): SetupPlan {
-  const plan: SetupPlan = { manualKeys: [], unsupported: [] };
+  const plan: SetupPlan = { manualKeys: [], unsupported: [], refused: [] };
   // anthropic is always served by the Claude Code CLI — a `claude setup-token`
   // subscription login covers it. Trigger on either an explicit anthropic auth
   // entry OR any anthropic/… model in the roster (an entry is entirely optional).
   const anthropicEntry = auth.find((entry) => entry.provider === "anthropic");
+  // A refused anthropic entry must not lend its tokenEnv to the Claude export.
+  const anthropicRefusal = anthropicEntry ? authShapeRefusal(anthropicEntry) : null;
+  if (anthropicRefusal) {
+    plan.refused.push(anthropicRefusal);
+  }
   const usesAnthropicModel = models.some(
     (model) => model === "anthropic" || model.startsWith("anthropic/"),
   );
-  if (anthropicEntry || usesAnthropicModel) {
-    plan.claudeLogin = { tokenEnv: anthropicEntry?.tokenEnv ?? "CLAUDE_CODE_OAUTH_TOKEN" };
+  if ((anthropicEntry && !anthropicRefusal) || usesAnthropicModel) {
+    plan.claudeLogin = {
+      tokenEnv:
+        anthropicEntry && !anthropicRefusal
+          ? (anthropicEntry.tokenEnv ?? "CLAUDE_CODE_OAUTH_TOKEN")
+          : "CLAUDE_CODE_OAUTH_TOKEN",
+    };
   }
   for (const entry of auth) {
     if (entry.provider === "anthropic") {
       continue; // handled above (claude engine); mode is irrelevant here.
-    } else if (entry.mode === "oauth" && entry.provider === "openai" && entry.tokenEnv) {
+    }
+    // An export line cannot repair a config the review refuses.
+    const refusal = authShapeRefusal(entry);
+    if (refusal) {
+      plan.refused.push(refusal);
+      continue;
+    }
+    if (entry.mode === "oauth" && entry.provider === "openai" && entry.tokenEnv) {
       plan.chatgptLogin = { tokenEnv: entry.tokenEnv };
     } else if (entry.mode === "oauth" && entry.provider === "xai" && entry.tokenEnv) {
       plan.grokLogin = { tokenEnv: entry.tokenEnv };
@@ -160,6 +182,30 @@ async function readStoredAccessToken(provider: string): Promise<StoredOauthAcces
 export function superGrokTokenComplaint(token: string, tokenEnv: string): string | null {
   const shape = checkOauthTokenShape("xai", token, tokenEnv);
   return shape.ok ? (shape.warning ?? null) : shape.detail;
+}
+
+/**
+ * Why a finished SuperGrok login must not be exported.
+ * Null when the stored access token is one a review will take with no warning.
+ */
+export function superGrokLoginExportError(
+  stored: StoredOauthAccess | null,
+  tokenEnv: string,
+): string | null {
+  if (!stored) {
+    return (
+      "The login finished but no live SuperGrok access token was stored. " +
+      "Re-run `ecr setup-auth` to try again."
+    );
+  }
+  const complaint = superGrokTokenComplaint(stored.token, tokenEnv);
+  if (!complaint) {
+    return null;
+  }
+  return (
+    `The login finished, but the stored access token is one a review would not accept. ` +
+    `${complaint} Nothing was exported.`
+  );
 }
 
 export function remainingLabel(expiresMs: number, now = Date.now()): string {
@@ -398,11 +444,9 @@ export async function setupAuthCommand(argv: string[] = []): Promise<void> {
               );
             }
             stored = await readStoredAccessToken("xai");
-            if (!stored) {
-              throw new Error(
-                "The login finished but no live SuperGrok access token was stored. " +
-                  "Re-run `ecr setup-auth` to try again.",
-              );
+            const exportError = superGrokLoginExportError(stored, tokenEnv);
+            if (exportError) {
+              throw new Error(exportError);
             }
           }
         }
@@ -456,6 +500,11 @@ export async function setupAuthCommand(argv: string[] = []): Promise<void> {
       );
     }
 
+    for (const detail of plan.refused) {
+      err("");
+      err(detail);
+    }
+
     if (exports.length > 0) {
       const rc = process.env.SHELL?.includes("zsh") ? "~/.zshrc" : "your shell config";
       err("");
@@ -466,9 +515,12 @@ export async function setupAuthCommand(argv: string[] = []): Promise<void> {
       }
       out("");
       err(`Then restart your shell (or \`source ${rc}\`) and run \`ecr doctor\` to verify.`);
-    } else {
+    } else if (plan.refused.length === 0) {
       err("");
       err("Nothing to add — run `ecr doctor` to verify your setup.");
+    }
+    if (plan.refused.length > 0) {
+      process.exitCode = 1;
     }
   } catch (error) {
     err(`setup-auth failed: ${errorMessage(error)}`);
