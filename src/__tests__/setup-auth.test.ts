@@ -15,6 +15,7 @@ import {
   setupAuthCommand,
   superGrokTokenComplaint,
   superGrokLoginExportError,
+  ciSeedRejectedAccessError,
   SUPERGROK_LOGIN_ARGS,
 } from "../commands/setup-auth.js";
 import { CONFIG_DIRNAME } from "../config/load.js";
@@ -125,6 +126,34 @@ test("plan: a non-xai entry that names an xAI credential is refused", () => {
   ]);
   expect(oauth.chatgptLogin).toBeUndefined();
   expect(oauth.refused.join("\n")).toContain("xai's");
+});
+
+test("plan: the SuperGrok refresh token env is refused for every provider", () => {
+  const openai = planFromAuth([
+    { provider: "openai", mode: "oauth", tokenEnv: "XAI_OAUTH_REFRESH_TOKEN" },
+  ]);
+  expect(openai.chatgptLogin).toBeUndefined();
+  expect(openai.refused[0]).toContain("access token only");
+
+  const xai = planFromAuth([
+    { provider: "xai", mode: "oauth", tokenEnv: "XAI_OAUTH_REFRESH_TOKEN" },
+  ]);
+  expect(xai.grokLogin).toBeUndefined();
+  expect(xai.refused[0]).toContain("access token only");
+});
+
+test("a refused CI seed token does not reuse the local setup-auth instructions", () => {
+  const message = ciSeedRejectedAccessError({
+    store: "expo/code-review-sessions",
+    targets: ["expo/expo"],
+  });
+  expect(message).toContain("Nothing was written");
+  expect(message).toContain("temporary login was discarded");
+  expect(message).toContain(
+    "ecr setup-auth --ci-store expo/code-review-sessions --ci-target expo/expo",
+  );
+  expect(message).not.toContain("OpenCode's store");
+  expect(message).not.toContain("export");
 });
 
 test("plan: a forbidden token env is refused instead of a success checkmark", () => {

@@ -335,6 +335,20 @@ export function exportLine(tokenEnv: string, value: string): string {
   return `export ${tokenEnv}='${value.replace(/'/g, "'\\''")}'`;
 }
 
+/**
+ * What to tell the operator when the CI login's access token cannot be saved.
+ * The local setup-auth text points at an export line and the developer's OpenCode store.
+ * This mode already deleted the temporary store, so that text names the wrong fix.
+ */
+export function ciSeedRejectedAccessError(repos: CiSeedRepos): string {
+  const targets = repos.targets.map((target) => ` --ci-target ${target}`).join("");
+  return (
+    "The login returned an access token that a review would refuse. " +
+    "Nothing was written. The temporary login was discarded. " +
+    `Re-run \`ecr setup-auth --ci-store ${repos.store}${targets}\`.`
+  );
+}
+
 async function runCiSeed(
   repos: CiSeedRepos,
   yes: boolean,
@@ -363,9 +377,7 @@ async function runCiSeed(
   // A warning does not block the seed: a shorter lifetime from xAI is still the token CI gets.
   const shape = checkOauthTokenShape("xai", pair.access, CI_ACCESS_SECRET);
   if (!shape.ok) {
-    throw new Error(
-      `The login returned an access token that a review would refuse. ${shape.detail}`,
-    );
+    throw new Error(ciSeedRejectedAccessError(repos));
   }
   await writeSecrets(ciSecretWrites(pair, repos));
   err("");

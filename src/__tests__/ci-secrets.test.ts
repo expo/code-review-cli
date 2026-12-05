@@ -17,10 +17,11 @@ import { resetTrustedToolCache } from "../core/exec.js";
 // Records each call as "argv | stdin", so a test can prove where a token went.
 const FAKE_GH = `#!/bin/sh
 case "$*" in
-  "api repos/"*"/actions/secrets/public-key")
+  "api repos/"*)
     case "$*" in *"$FAKE_GH_UNREACHABLE"*) [ -n "$FAKE_GH_UNREACHABLE" ] && { echo "HTTP 404: Not Found" >&2; exit 1; } ;; esac
     printf '%s | \\n' "$*" >> "$FAKE_GH_DIR/calls.log"
-    printf '{"key_id":"k"}' ;;
+    case "$*" in *"$FAKE_GH_NOT_ADMIN"*) [ -n "$FAKE_GH_NOT_ADMIN" ] && { printf 'false\\n'; exit 0; } ;; esac
+    printf 'true\\n' ;;
   "secret set "*)
     value=$(cat)
     case "$*" in *"$FAKE_GH_FAIL_WRITE"*) [ -n "$FAKE_GH_FAIL_WRITE" ] && { echo "HTTP 403: Resource not accessible" >&2; exit 1; } ;; esac
@@ -44,12 +45,19 @@ beforeEach(async () => {
   await writeFile(path.join(dir, "gh"), FAKE_GH, "utf8");
   await chmod(path.join(dir, "gh"), 0o755);
   await writeFile(path.join(dir, "calls.log"), "", "utf8");
-  for (const name of ["PATH", "FAKE_GH_DIR", "FAKE_GH_UNREACHABLE", "FAKE_GH_FAIL_WRITE"]) {
+  for (const name of [
+    "PATH",
+    "FAKE_GH_DIR",
+    "FAKE_GH_UNREACHABLE",
+    "FAKE_GH_NOT_ADMIN",
+    "FAKE_GH_FAIL_WRITE",
+  ]) {
     saved[name] = process.env[name];
   }
   process.env.PATH = `${dir}${delimiter}${saved.PATH ?? ""}`;
   process.env.FAKE_GH_DIR = dir;
   delete process.env.FAKE_GH_UNREACHABLE;
+  delete process.env.FAKE_GH_NOT_ADMIN;
   delete process.env.FAKE_GH_FAIL_WRITE;
   resetTrustedToolCache();
 });
@@ -113,6 +121,8 @@ test("a failed write stops the rest and names what is already saved, with no tok
   const message = (error as Error).message;
   expect(message).toContain(`could not write ${CI_ACCESS_SECRET} to expo/expo`);
   expect(message).toContain("HTTP 403");
+  expect(message).toContain("cannot set secrets in expo/expo");
+  expect(message).not.toContain("signs in again");
   expect(message).toContain(`${CI_REFRESH_SECRET} in expo/code-review-sessions`);
   expect(message).not.toContain(PAIR.access);
   expect(message).not.toContain(PAIR.refresh);
@@ -122,12 +132,19 @@ test("a failed write stops the rest and names what is already saved, with no tok
 test("an unreachable repo fails before any login or write", async () => {
   await assertSecretsReachable(["expo/code-review-sessions", "expo/expo", "expo/expo"]);
   expect(await calls()).toEqual([
-    "api repos/expo/code-review-sessions/actions/secrets/public-key | ",
-    "api repos/expo/expo/actions/secrets/public-key | ",
+    "api repos/expo/code-review-sessions --jq .permissions.admin | ",
+    "api repos/expo/expo --jq .permissions.admin | ",
   ]);
 
-  process.env.FAKE_GH_UNREACHABLE = "repos/expo/expo/";
+  process.env.FAKE_GH_UNREACHABLE = "repos/expo/expo ";
   await expect(assertSecretsReachable(["expo/code-review-sessions", "expo/expo"])).rejects.toThrow(
-    /cannot reach the Actions secrets of expo\/expo \(HTTP 404: Not Found\).*Nothing was changed/s,
+    /cannot read expo\/expo \(HTTP 404: Not Found\).*Nothing was changed/s,
+  );
+});
+
+test("read access is not treated as permission to write secrets", async () => {
+  process.env.FAKE_GH_NOT_ADMIN = "repos/expo/expo ";
+  await expect(assertSecretsReachable(["expo/code-review-sessions", "expo/expo"])).rejects.toThrow(
+    /cannot set secrets in expo\/expo.*admin role.*Nothing was changed/s,
   );
 });
