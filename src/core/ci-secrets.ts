@@ -64,19 +64,28 @@ function firstLine(text: string): string {
 }
 
 /**
- * Fail before the login when `gh` cannot reach the Actions secrets of a repo.
- * A login that cannot be saved is wasted.
+ * Fail before the device login when this `gh` login cannot set Actions secrets.
+ * The secrets public key is readable by anyone who can read the repo, so that
+ * response is not proof of a later write. On github.com, setting a secret needs
+ * the admin role. A login that cannot be saved is wasted, and the temporary
+ * store is deleted when the login returns.
  */
 export async function assertSecretsReachable(repos: string[]): Promise<void> {
   const gh = await resolveTrustedTool("gh");
   for (const repo of new Set(repos)) {
-    const result = await run(gh, ["api", `repos/${repo}/actions/secrets/public-key`], {
+    const result = await run(gh, ["api", `repos/${repo}`, "--jq", ".permissions.admin"], {
       check: false,
     });
     if (result.code !== 0) {
       throw new Error(
-        `\`gh\` cannot reach the Actions secrets of ${repo} (${firstLine(result.stderr) || "no detail"}). ` +
-          `Sign in with \`gh auth login\` as someone who can set secrets there. Nothing was changed.`,
+        `\`gh\` cannot read ${repo} (${firstLine(result.stderr) || "no detail"}). ` +
+          `Sign in with \`gh auth login\`. Nothing was changed.`,
+      );
+    }
+    if (result.stdout.trim() !== "true") {
+      throw new Error(
+        `\`gh\` cannot set secrets in ${repo}. ` +
+          `On github.com that needs an admin role on the repo. Nothing was changed.`,
       );
     }
   }
@@ -95,10 +104,16 @@ export async function writeSecrets(writes: SecretWrite[]): Promise<void> {
       check: false,
     });
     if (result.code !== 0) {
+      const detail = firstLine(result.stderr) || "no detail";
+      const saved =
+        done.length > 0 ? `Already written: ${done.join(", ")}. ` : "Nothing was written. ";
+      // A 403 means this account cannot write secrets. Another device login hits the same 403.
+      const next = /\b403\b/.test(result.stderr)
+        ? `\`gh\` cannot set secrets in ${write.repo}. ` +
+          `A repeated sign-in cannot succeed until this account can write secrets there.`
+        : `Run the same command again; it signs in again and writes every secret.`;
       throw new Error(
-        `could not write ${write.name} to ${write.repo} (${firstLine(result.stderr) || "no detail"}). ` +
-          (done.length > 0 ? `Already written: ${done.join(", ")}. ` : "Nothing was written. ") +
-          `Run the same command again; it signs in again and writes every secret.`,
+        `could not write ${write.name} to ${write.repo} (${detail}). ${saved}${next}`,
       );
     }
     done.push(`${write.name} in ${write.repo}`);

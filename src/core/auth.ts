@@ -294,6 +294,14 @@ export function authShapeRefusal(
   if (!tokenEnv) {
     return null;
   }
+  // The CI seed writes this secret. A review must not read it back as its credential.
+  // An openai oauth entry would stage the opaque value as that provider's refresh token.
+  if (tokenEnv === "XAI_OAUTH_REFRESH_TOKEN") {
+    return (
+      `auth.tokenEnv is "${tokenEnv}", the SuperGrok refresh token. ` +
+      `A review uses the access token only (XAI_OAUTH_ACCESS_TOKEN, auth.mode "oauth").`
+    );
+  }
   if (FORBIDDEN_TOKEN_ENVS.has(tokenEnv)) {
     return (
       `auth.tokenEnv is "${tokenEnv}", a well-known non-provider secret; refusing to ` +

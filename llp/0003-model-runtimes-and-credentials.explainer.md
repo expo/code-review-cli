@@ -357,6 +357,8 @@ both other checks and forwards the Anthropic subscription token to a foreign pro
 ([observed] `auth.ts` `ANTHROPIC_TOKEN_ENVS`; commit `93aaf30`). The same guard
 covers `XAI_TOKEN_ENVS`: a non-xai entry that names `XAI_OAUTH_ACCESS_TOKEN` is
 refused, and `XAI_API_KEY` is owned through `PROVIDER_KEY_ENV`.
+`XAI_OAUTH_REFRESH_TOKEN` is refused for every provider, including `xai`
+(`authShapeRefusal`). A review uses the access token only.
 `CODEX_OAUTH_TOKEN_ENVS` gives both Codex names to `openai`. `upstream` counts as
 the owner only for an api-key alias. An oauth entry is staged under its own
 `provider`, so `upstream` decides nothing there. An xAI credential never passes
