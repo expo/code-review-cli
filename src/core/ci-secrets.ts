@@ -66,14 +66,14 @@ function firstLine(text: string): string {
 /**
  * Fail before the device login when this `gh` login cannot set Actions secrets.
  * The secrets public key is readable by anyone who can read the repo, so that
- * response is not proof of a later write. On github.com, setting a secret needs
- * the admin role. A login that cannot be saved is wasted, and the temporary
- * store is deleted when the login returns.
+ * response is not proof of a later write. On github.com, write access can set
+ * a repository secret. Read, triage, and moderate cannot. A login that cannot
+ * be saved is wasted, and the temporary store is deleted when the login returns.
  */
 export async function assertSecretsReachable(repos: string[]): Promise<void> {
   const gh = await resolveTrustedTool("gh");
   for (const repo of new Set(repos)) {
-    const result = await run(gh, ["api", `repos/${repo}`, "--jq", ".permissions.admin"], {
+    const result = await run(gh, ["api", `repos/${repo}`, "--jq", ".permissions.push"], {
       check: false,
     });
     if (result.code !== 0) {
@@ -85,7 +85,7 @@ export async function assertSecretsReachable(repos: string[]): Promise<void> {
     if (result.stdout.trim() !== "true") {
       throw new Error(
         `\`gh\` cannot set secrets in ${repo}. ` +
-          `On github.com that needs an admin role on the repo. Nothing was changed.`,
+          `On github.com that needs write access to the repo. Nothing was changed.`,
       );
     }
   }

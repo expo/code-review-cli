@@ -20,7 +20,7 @@ case "$*" in
   "api repos/"*)
     case "$*" in *"$FAKE_GH_UNREACHABLE"*) [ -n "$FAKE_GH_UNREACHABLE" ] && { echo "HTTP 404: Not Found" >&2; exit 1; } ;; esac
     printf '%s | \\n' "$*" >> "$FAKE_GH_DIR/calls.log"
-    case "$*" in *"$FAKE_GH_NOT_ADMIN"*) [ -n "$FAKE_GH_NOT_ADMIN" ] && { printf 'false\\n'; exit 0; } ;; esac
+    case "$*" in *"$FAKE_GH_NO_WRITE"*) [ -n "$FAKE_GH_NO_WRITE" ] && { printf 'false\\n'; exit 0; } ;; esac
     printf 'true\\n' ;;
   "secret set "*)
     value=$(cat)
@@ -49,7 +49,7 @@ beforeEach(async () => {
     "PATH",
     "FAKE_GH_DIR",
     "FAKE_GH_UNREACHABLE",
-    "FAKE_GH_NOT_ADMIN",
+    "FAKE_GH_NO_WRITE",
     "FAKE_GH_FAIL_WRITE",
   ]) {
     saved[name] = process.env[name];
@@ -57,7 +57,7 @@ beforeEach(async () => {
   process.env.PATH = `${dir}${delimiter}${saved.PATH ?? ""}`;
   process.env.FAKE_GH_DIR = dir;
   delete process.env.FAKE_GH_UNREACHABLE;
-  delete process.env.FAKE_GH_NOT_ADMIN;
+  delete process.env.FAKE_GH_NO_WRITE;
   delete process.env.FAKE_GH_FAIL_WRITE;
   resetTrustedToolCache();
 });
@@ -132,8 +132,8 @@ test("a failed write stops the rest and names what is already saved, with no tok
 test("an unreachable repo fails before any login or write", async () => {
   await assertSecretsReachable(["expo/code-review-sessions", "expo/expo", "expo/expo"]);
   expect(await calls()).toEqual([
-    "api repos/expo/code-review-sessions --jq .permissions.admin | ",
-    "api repos/expo/expo --jq .permissions.admin | ",
+    "api repos/expo/code-review-sessions --jq .permissions.push | ",
+    "api repos/expo/expo --jq .permissions.push | ",
   ]);
 
   process.env.FAKE_GH_UNREACHABLE = "repos/expo/expo ";
@@ -143,8 +143,8 @@ test("an unreachable repo fails before any login or write", async () => {
 });
 
 test("read access is not treated as permission to write secrets", async () => {
-  process.env.FAKE_GH_NOT_ADMIN = "repos/expo/expo ";
+  process.env.FAKE_GH_NO_WRITE = "repos/expo/expo ";
   await expect(assertSecretsReachable(["expo/code-review-sessions", "expo/expo"])).rejects.toThrow(
-    /cannot set secrets in expo\/expo.*admin role.*Nothing was changed/s,
+    /cannot set secrets in expo\/expo.*write access.*Nothing was changed/s,
   );
 });

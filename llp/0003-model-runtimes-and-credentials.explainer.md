@@ -304,7 +304,7 @@ tool `docs_search_platform_docs`.
 process of a pass granted a server gets that server's token env, so the proxy it
 starts can read it. Other passes never hold the token. A token env must not name a
 `FORBIDDEN_TOKEN_ENVS` secret, a model credential (including the Codex subscription
-tokens `ecr setup-auth` exports) or an `auth.tokenEnv`, because the server would
+tokens `ecr setup-auth` exports, and `XAI_OAUTH_REFRESH_TOKEN`) or an `auth.tokenEnv`, because the server would
 receive it. That rule runs at load and again before each engine
 starts, against the run's own auth (a routing manifest can replace the root's), like
 `auth.tokenEnv`. `mcpServers` is root-only: a scope config cannot add a server, because
@@ -359,6 +359,9 @@ covers `XAI_TOKEN_ENVS`: a non-xai entry that names `XAI_OAUTH_ACCESS_TOKEN` is
 refused, and `XAI_API_KEY` is owned through `PROVIDER_KEY_ENV`.
 `XAI_OAUTH_REFRESH_TOKEN` is refused for every provider, including `xai`
 (`authShapeRefusal`). A review uses the access token only.
+The name is in `MODEL_CREDENTIAL_ENVS`, so an MCP server cannot use it as its
+token env. It is not in `XAI_TOKEN_ENVS`, which would let an xai entry pass
+the ownership check.
 `CODEX_OAUTH_TOKEN_ENVS` gives both Codex names to `openai`. `upstream` counts as
 the owner only for an api-key alias. An oauth entry is staged under its own
 `provider`, so `upstream` decides nothing there. An xAI credential never passes

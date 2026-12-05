@@ -52,6 +52,13 @@ const XAI_TOKEN_ENVS: Record<string, string> = {
 };
 
 /**
+ * SuperGrok refresh token.
+ * An MCP server must not be pointed at it.
+ * It stays out of XAI_TOKEN_ENVS, which would let an xai oauth entry claim it.
+ */
+const XAI_OAUTH_REFRESH_ENV = "XAI_OAUTH_REFRESH_TOKEN";
+
+/**
  * The env vars `ecr setup-auth` exports for a Codex (ChatGPT) subscription login.
  * They belong to openai.
  * Without an owner, an xai oauth entry could name one: a ChatGPT access token is a JWT too.
@@ -63,12 +70,14 @@ const CODEX_OAUTH_TOKEN_ENVS: Record<string, string> = {
 
 /**
  * Every env var that can hold a model provider credential.
- * An MCP server token env may not name one. `auth.tokenEnv` still can.
+ * An MCP server token env may not name one.
+ * `auth.tokenEnv` may name one, except the SuperGrok refresh token above.
  */
 export const MODEL_CREDENTIAL_ENVS: ReadonlySet<string> = new Set([
   ...Object.values(PROVIDER_KEY_ENV),
   ...Object.keys(ANTHROPIC_TOKEN_ENVS),
   ...Object.keys(XAI_TOKEN_ENVS),
+  XAI_OAUTH_REFRESH_ENV,
   ...Object.keys(CODEX_OAUTH_TOKEN_ENVS),
 ]);
 
@@ -296,7 +305,7 @@ export function authShapeRefusal(
   }
   // The CI seed writes this secret. A review must not read it back as its credential.
   // An openai oauth entry would stage the opaque value as that provider's refresh token.
-  if (tokenEnv === "XAI_OAUTH_REFRESH_TOKEN") {
+  if (tokenEnv === XAI_OAUTH_REFRESH_ENV) {
     return (
       `auth.tokenEnv is "${tokenEnv}", the SuperGrok refresh token. ` +
       `A review uses the access token only (XAI_OAUTH_ACCESS_TOKEN, auth.mode "oauth").`
