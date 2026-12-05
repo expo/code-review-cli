@@ -1,7 +1,9 @@
+import { spawn } from "node:child_process";
 import { test, expect } from "bun:test";
 import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 import {
   parseCiSeedArgs,
@@ -16,6 +18,7 @@ import {
   superGrokTokenComplaint,
   superGrokLoginExportError,
   ciSeedRejectedAccessError,
+  ciSeedShortLivedAccessWarning,
   SUPERGROK_LOGIN_ARGS,
 } from "../commands/setup-auth.js";
 import { CONFIG_DIRNAME } from "../config/load.js";
@@ -154,6 +157,19 @@ test("a refused CI seed token does not reuse the local setup-auth instructions",
   );
   expect(message).not.toContain("OpenCode's store");
   expect(message).not.toContain("export");
+});
+
+test("a short-lived CI access token warns with the CI seed command", () => {
+  const access = superGrokJwt(90 * 60);
+  const warning = ciSeedShortLivedAccessWarning(
+    { store: "expo/code-review-sessions", targets: ["expo/expo"] },
+    access,
+  );
+  expect(warning).toContain("expires in 90 minute(s)");
+  expect(warning).toContain(
+    "ecr setup-auth --ci-store expo/code-review-sessions --ci-target expo/expo",
+  );
+  expect(warning).not.toContain("`ecr setup-auth`");
 });
 
 test("plan: a forbidden token env is refused instead of a success checkmark", () => {
@@ -446,3 +462,81 @@ test("a CI login that fails or stores no token pair changes nothing and leaves n
     });
   }
 });
+
+/** Wait until `file` exists and return its contents. */
+async function waitForFile(file: string): Promise<string> {
+  const started = Date.now();
+  while (Date.now() - started < 10_000) {
+    try {
+      return await readFile(file, "utf8");
+    } catch {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  }
+  throw new Error(`timed out waiting for ${file}`);
+}
+
+/**
+ * The login child sleeps after writing the refresh token.
+ * Signaling its process group is what a terminal interrupt does during spawnSync.
+ */
+async function expectStoreDeletedOnSignal(signal: NodeJS.Signals): Promise<void> {
+  const dir = await mkdtemp(path.join(tmpdir(), "ecr-ci-seed-signal-"));
+  const cli = path.join(dir, "opencode");
+  const dataFile = path.join(dir, "data-home");
+  const script = path.join(dir, "parent.ts");
+  const setupAuth = fileURLToPath(new URL("../commands/setup-auth.ts", import.meta.url));
+  await writeFile(
+    cli,
+    `#!/bin/sh
+mkdir -p "$XDG_DATA_HOME/opencode"
+printf '%s\\n' '{"xai":{"type":"oauth","access":"eyJ.SEED.sig","refresh":"SEED-REFRESH"}}' > "$XDG_DATA_HOME/opencode/auth.json"
+printf '%s\\n' "$XDG_DATA_HOME" > ${JSON.stringify(dataFile)}
+sleep 30
+`,
+    "utf8",
+  );
+  await chmod(cli, 0o755);
+  await writeFile(
+    script,
+    `import { superGrokLoginInTemporaryStore } from ${JSON.stringify(setupAuth)};\n` +
+      `await superGrokLoginInTemporaryStore(${JSON.stringify(cli)});\n`,
+    "utf8",
+  );
+  const parent = spawn(process.execPath, [script], {
+    detached: true,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let stderr = "";
+  parent.stderr?.on("data", (chunk: Buffer | string) => {
+    stderr += String(chunk);
+  });
+  try {
+    const dataHome = (await waitForFile(dataFile)).trim();
+    expect(await readFile(path.join(dataHome, "opencode", "auth.json"), "utf8")).toContain(
+      "SEED-REFRESH",
+    );
+    const exited = new Promise<number | null>((resolve) => parent.once("exit", resolve));
+    process.kill(-(parent.pid as number), signal);
+    const code = await exited;
+    expect(code, stderr).not.toBeNull();
+    await expect(stat(dataHome)).rejects.toThrow();
+  } finally {
+    if (parent.pid !== undefined && parent.exitCode === null && !parent.killed) {
+      try {
+        process.kill(-parent.pid, "SIGKILL");
+      } catch {
+        // The process group is already gone.
+      }
+    }
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+test("an interrupt during the CI login deletes the temporary store", async () => {
+  await expectStoreDeletedOnSignal("SIGINT");
+}, 20_000);
+
+test("a hangup during the CI login deletes the temporary store", async () => {
+  await expectStoreDeletedOnSignal("SIGHUP");
+}, 20_000);
