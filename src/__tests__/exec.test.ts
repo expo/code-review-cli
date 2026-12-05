@@ -366,6 +366,45 @@ test("should run each cleanup that was not cancelled when the process gets SIGTE
   }
 }, 20_000);
 
+/** Start a process that registers one cleanup with `options`, send it SIGHUP, and report the result. */
+async function hangUpWithCleanup(options: string): Promise<{ code: number | null; ran: boolean }> {
+  const dir = await mkdtemp(join(tmpdir(), "ecr-exec-test-"));
+  const script = join(dir, "parent.ts");
+  const removed = join(dir, "removed");
+  const execModule = fileURLToPath(new URL("../core/exec.ts", import.meta.url));
+  await mkdir(removed);
+  await writeFile(
+    script,
+    `import { rmSync } from "node:fs";\n` +
+      `import { runAtExit } from ${JSON.stringify(execModule)};\n` +
+      `runAtExit(() => rmSync(${JSON.stringify(removed)}, { recursive: true })${options});\n` +
+      `console.log("ready");\n` +
+      `setInterval(() => {}, 1000);\n`,
+  );
+  const parent = spawnPiped(process.execPath, [script]);
+  try {
+    const exited = new Promise<number | null>((resolve) => parent.once("exit", resolve));
+    await Promise.race([
+      new Promise((resolve) => parent.stdout?.once("data", resolve)),
+      exited.then((code) => Promise.reject(new Error(`the parent exited early: ${code}`))),
+    ]);
+    parent.kill("SIGHUP");
+    return { code: await exited, ran: !existsSync(removed) };
+  } finally {
+    parent.kill("SIGKILL");
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+test("should run a hangup cleanup when the process gets SIGHUP", async () => {
+  expect(await hangUpWithCleanup(", { hangup: true }")).toEqual({ code: 129, ran: true });
+}, 20_000);
+
+test("should leave SIGHUP to the system for a cleanup without hangup", async () => {
+  // A handler for every command would undo nohup.
+  expect(await hangUpWithCleanup("")).toEqual({ code: null, ran: false });
+}, 20_000);
+
 /**
  * Start a parent process that runs `body` with exec.ts imported as `exec`.
  * Resolves with the pid the parent prints as `<name>=<pid>`.

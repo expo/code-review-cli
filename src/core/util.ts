@@ -26,6 +26,22 @@ export function publicFailureReason(error: unknown): string {
   return message;
 }
 
+/** Run `run` on every item, with at most `limit` calls at the same time. */
+export async function mapWithLimit<T>(
+  items: T[],
+  limit: number,
+  run: (item: T, index: number) => Promise<void>,
+): Promise<void> {
+  let next = 0;
+  const worker = async (): Promise<void> => {
+    while (next < items.length) {
+      const index = next++;
+      await run(items[index]!, index);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(Math.max(1, limit), items.length) }, worker));
+}
+
 /** Collapse whitespace + lowercase — for tolerant code matching / fingerprinting. */
 export function normalizeCode(text: string): string {
   return text.replace(/\s+/g, " ").trim().toLowerCase();

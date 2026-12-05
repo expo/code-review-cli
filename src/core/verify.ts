@@ -11,7 +11,7 @@ import { addTokenUsage, promptAndParse, VERIFIER_AGENT } from "./opencode.js";
 import type { OpencodeHandle, TokenUsage } from "./opencode.js";
 import { buildVerifierSystem, buildVerifierTask } from "./prompts.js";
 import type { VerifierCitedSource } from "./prompts.js";
-import { errorMessage, normalizeCode } from "./util.js";
+import { errorMessage, mapWithLimit, normalizeCode } from "./util.js";
 
 // Verification runs after coordination (a serial tail step); keep it short. It
 // runs criticals in parallel, so this bounds the added latency regardless of count.
@@ -309,19 +309,4 @@ export async function verifyFindings(
     tokens,
     model,
   };
-}
-
-async function mapWithLimit<T>(
-  items: T[],
-  limit: number,
-  run: (item: T, index: number) => Promise<void>,
-): Promise<void> {
-  let next = 0;
-  const worker = async (): Promise<void> => {
-    while (next < items.length) {
-      const index = next++;
-      await run(items[index]!, index);
-    }
-  };
-  await Promise.all(Array.from({ length: Math.min(Math.max(1, limit), items.length) }, worker));
 }
