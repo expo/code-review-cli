@@ -1,5 +1,6 @@
 // @ref LLP 0007#doctor-and-setup-auth — derives a plan from auth config, then guides local credential acquisition
 import { spawnSync } from "node:child_process";
+import { rmSync } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -19,6 +20,7 @@ import {
 } from "../core/ci-secrets.js";
 import type { CiSeedRepos, OauthPair } from "../core/ci-secrets.js";
 import { claudeSubscriptionActive, resolveClaudeCli } from "../core/claude-code.js";
+import { runAtExit } from "../core/exec.js";
 import { resolveOpencodeCli } from "../core/opencode.js";
 import { errorMessage } from "../core/util.js";
 
@@ -202,6 +204,11 @@ export function parseCiSeedArgs(argv: string[]): CiSeedRepos | null {
  */
 export async function superGrokLoginInTemporaryStore(opencodeCli: string): Promise<OauthPair> {
   const dataHome = await mkdtemp(path.join(os.tmpdir(), "ecr-ci-seed-"));
+  // The directory holds the refresh token, and a signal skips the finally block.
+  // A closed terminal ends the login the same way, so the hangup runs the delete too.
+  const forget = runAtExit(() => rmSync(dataHome, { recursive: true, force: true }), {
+    hangup: true,
+  });
   try {
     const result = spawnSync(opencodeCli, [...SUPERGROK_LOGIN_ARGS], {
       stdio: "inherit",
@@ -230,6 +237,7 @@ export async function superGrokLoginInTemporaryStore(opencodeCli: string): Promi
     return pair;
   } finally {
     await rm(dataHome, { recursive: true, force: true });
+    forget();
   }
 }
 
@@ -335,17 +343,43 @@ export function exportLine(tokenEnv: string, value: string): string {
   return `export ${tokenEnv}='${value.replace(/'/g, "'\\''")}'`;
 }
 
+/** The command that signs in again and writes the same CI secrets. */
+function ciSeedCommand(repos: CiSeedRepos): string {
+  const targets = repos.targets.map((target) => ` --ci-target ${target}`).join("");
+  return `ecr setup-auth --ci-store ${repos.store}${targets}`;
+}
+
 /**
  * What to tell the operator when the CI login's access token cannot be saved.
  * The local setup-auth text points at an export line and the developer's OpenCode store.
  * This mode already deleted the temporary store, so that text names the wrong fix.
  */
 export function ciSeedRejectedAccessError(repos: CiSeedRepos): string {
-  const targets = repos.targets.map((target) => ` --ci-target ${target}`).join("");
   return (
     "The login returned an access token that a review would refuse. " +
     "Nothing was written. The temporary login was discarded. " +
-    `Re-run \`ecr setup-auth --ci-store ${repos.store}${targets}\`.`
+    `Re-run \`${ciSeedCommand(repos)}\`.`
+  );
+}
+
+/**
+ * Warning after a CI seed saved an access token a review would still flag.
+ * The shared shape warning names local setup-auth, which does not replace these secrets.
+ */
+export function ciSeedShortLivedAccessWarning(
+  repos: CiSeedRepos,
+  access: string,
+  now = Date.now(),
+): string {
+  const expires = jwtExpiryMs(access);
+  const when =
+    expires === null
+      ? "soon"
+      : `in ${Math.max(1, Math.round((expires - now) / 60_000))} minute(s)`;
+  return (
+    `${CI_ACCESS_SECRET}'s SuperGrok access token expires ${when}. ` +
+    "A pass that is still running then fails, because the review cannot renew the token. " +
+    `Re-run \`${ciSeedCommand(repos)}\` for a longer one.`
   );
 }
 
@@ -375,6 +409,7 @@ async function runCiSeed(
   const pair = await superGrokLoginInTemporaryStore(opencodeCli);
   // A token that a review would refuse must not reach a secret.
   // A warning does not block the seed: a shorter lifetime from xAI is still the token CI gets.
+  // The shared warning names local setup-auth, which does not replace these secrets.
   const shape = checkOauthTokenShape("xai", pair.access, CI_ACCESS_SECRET);
   if (!shape.ok) {
     throw new Error(ciSeedRejectedAccessError(repos));
@@ -388,7 +423,7 @@ async function runCiSeed(
     err(`The access token is valid for ${remainingLabel(expiresMs)}.`);
   }
   if (shape.warning) {
-    err(`Warning: ${shape.warning}`);
+    err(`Warning: ${ciSeedShortLivedAccessWarning(repos, pair.access)}`);
   }
   err(`Next: start the refresh workflow in ${repos.store} one time by hand to prove the chain.`);
 }
