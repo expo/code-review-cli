@@ -1,4 +1,7 @@
 import { test, expect } from "bun:test";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 
 import {
   planFromAuth,
@@ -7,10 +10,12 @@ import {
   accessTokenFromStore,
   opencodeLoginEnv,
   remainingLabel,
+  setupAuthCommand,
   superGrokTokenComplaint,
   superGrokLoginExportError,
   SUPERGROK_LOGIN_ARGS,
 } from "../commands/setup-auth.js";
+import { CONFIG_DIRNAME } from "../config/load.js";
 
 test("plan: the mixed setup needs one ChatGPT login and one manual key", () => {
   const plan = planFromAuth([
@@ -217,6 +222,76 @@ test("OpenCode logins keep project config off", () => {
     PATH: "/usr/bin",
     OPENCODE_DISABLE_PROJECT_CONFIG: "1",
   });
+});
+
+async function configRoot(auth: unknown): Promise<string> {
+  const root = await mkdtemp(path.join(tmpdir(), "ecr-setup-auth-"));
+  const dir = path.join(root, CONFIG_DIRNAME);
+  await mkdir(path.join(dir, "agents"), { recursive: true });
+  await writeFile(path.join(dir, "config.jsonc"), JSON.stringify({ auth }), "utf8");
+  await writeFile(path.join(dir, "coordinator.md"), "Coordinator.", "utf8");
+  await writeFile(path.join(dir, "agents", "review.md"), "Review.", "utf8");
+  return root;
+}
+
+async function runSetupAuth(
+  root: string,
+): Promise<{ stdout: string; stderr: string; exitCode: number | undefined }> {
+  const stdout: string[] = [];
+  const stderr: string[] = [];
+  const writeOut = process.stdout.write;
+  const writeErr = process.stderr.write;
+  const cwd = process.cwd();
+  const exitCode = process.exitCode;
+  process.stdout.write = ((chunk: string | Uint8Array) => {
+    stdout.push(String(chunk));
+    return true;
+  }) as typeof process.stdout.write;
+  process.stderr.write = ((chunk: string | Uint8Array) => {
+    stderr.push(String(chunk));
+    return true;
+  }) as typeof process.stderr.write;
+  process.chdir(root);
+  // Node ignores an assignment of undefined, so start from a clean success code.
+  process.exitCode = 0;
+  try {
+    await setupAuthCommand([]);
+    return { stdout: stdout.join(""), stderr: stderr.join(""), exitCode: process.exitCode };
+  } finally {
+    process.stdout.write = writeOut;
+    process.stderr.write = writeErr;
+    process.chdir(cwd);
+    // Undefined does not clear a code the command just set.
+    process.exitCode = exitCode ?? 0;
+  }
+}
+
+test("a refused-only auth plan is an error, not the no-setup message", async () => {
+  const root = await configRoot({
+    provider: "xai",
+    mode: "api-key",
+    tokenEnv: "XAI_OAUTH_ACCESS_TOKEN",
+  });
+  try {
+    const result = await runSetupAuth(root);
+    expect(result.stdout).not.toContain("needs no local credential setup");
+    expect(result.stderr).toContain('Set "mode": "oauth"');
+    expect(result.stderr).not.toContain("Nothing to add");
+    expect(result.exitCode).toBe(1);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("an api-key entry with no token env still needs no local setup", async () => {
+  const root = await configRoot({ provider: "openai", mode: "api-key" });
+  try {
+    const result = await runSetupAuth(root);
+    expect(result.stdout).toContain("needs no local credential setup");
+    expect(result.exitCode).toBe(0);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 test("opencode auth.json path honors XDG_DATA_HOME and falls back to ~/.local/share", () => {

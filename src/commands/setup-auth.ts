@@ -264,12 +264,14 @@ export async function setupAuthCommand(argv: string[] = []): Promise<void> {
       ]);
     }
 
+    // A refused-only plan still has an error to print. This return would exit 0.
     if (
       !plan.chatgptLogin &&
       !plan.claudeLogin &&
       !plan.grokLogin &&
       plan.manualKeys.length === 0 &&
-      plan.unsupported.length === 0
+      plan.unsupported.length === 0 &&
+      plan.refused.length === 0
     ) {
       out(
         "This repo's auth config needs no local credential setup (OpenCode's own login covers it).",
