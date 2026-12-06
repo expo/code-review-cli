@@ -381,6 +381,19 @@ test("a CI seed flag with a missing or bad repository is a usage error", () => {
   );
 });
 
+test("an unknown CI seed flag is a usage error", () => {
+  expect(() => parseCiSeedArgs(["--ci-targets", "expo/expo"])).toThrow(
+    "Unknown argument: --ci-targets",
+  );
+  expect(() => parseCiSeedArgs(["--ci-store=expo/code-review-sessions"])).toThrow(
+    "Unknown argument: --ci-store=expo/code-review-sessions",
+  );
+  expect(() =>
+    parseCiSeedArgs(["--ci-store", "expo/code-review-sessions", "--ci-target=expo/expo"]),
+  ).toThrow("Unknown argument: --ci-target=expo/expo");
+  expect(() => parseCiSeedArgs(["--yes=1"])).toThrow("Unknown argument: --yes=1");
+});
+
 // Stands in for `opencode auth login`: records how it was called, then acts on FAKE_OPENCODE_MODE.
 const FAKE_OPENCODE = `#!/bin/sh
 {

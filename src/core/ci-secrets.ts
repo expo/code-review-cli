@@ -69,6 +69,8 @@ function firstLine(text: string): string {
  * response is not proof of a later write. On github.com, write access can set
  * a repository secret. Read, triage, and moderate cannot. A login that cannot
  * be saved is wasted, and the temporary store is deleted when the login returns.
+ * A public repo still returns 200 when `gh` is logged out, and jq prints null.
+ * That is not a role check.
  */
 export async function assertSecretsReachable(repos: string[]): Promise<void> {
   const gh = await resolveTrustedTool("gh");
@@ -82,7 +84,15 @@ export async function assertSecretsReachable(repos: string[]): Promise<void> {
           `Sign in with \`gh auth login\`. Nothing was changed.`,
       );
     }
-    if (result.stdout.trim() !== "true") {
+    const permission = result.stdout.trim();
+    // GitHub omits `permissions` until the request is authenticated.
+    if (permission === "" || permission === "null") {
+      throw new Error(
+        `\`gh\` is not signed in, so it cannot set secrets in ${repo}. ` +
+          `Sign in with \`gh auth login\`. Nothing was changed.`,
+      );
+    }
+    if (permission !== "true") {
       throw new Error(
         `\`gh\` cannot set secrets in ${repo}. ` +
           `On github.com that needs write access to the repo. Nothing was changed.`,

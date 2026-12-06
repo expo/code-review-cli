@@ -21,6 +21,7 @@ case "$*" in
     case "$*" in *"$FAKE_GH_UNREACHABLE"*) [ -n "$FAKE_GH_UNREACHABLE" ] && { echo "HTTP 404: Not Found" >&2; exit 1; } ;; esac
     printf '%s | \\n' "$*" >> "$FAKE_GH_DIR/calls.log"
     case "$*" in *"$FAKE_GH_NO_WRITE"*) [ -n "$FAKE_GH_NO_WRITE" ] && { printf 'false\\n'; exit 0; } ;; esac
+    case "$*" in *"$FAKE_GH_ANON"*) [ -n "$FAKE_GH_ANON" ] && { if [ "$FAKE_GH_ANON_STDOUT" = empty ]; then exit 0; fi; printf 'null\\n'; exit 0; } ;; esac
     printf 'true\\n' ;;
   "secret set "*)
     value=$(cat)
@@ -50,6 +51,8 @@ beforeEach(async () => {
     "FAKE_GH_DIR",
     "FAKE_GH_UNREACHABLE",
     "FAKE_GH_NO_WRITE",
+    "FAKE_GH_ANON",
+    "FAKE_GH_ANON_STDOUT",
     "FAKE_GH_FAIL_WRITE",
   ]) {
     saved[name] = process.env[name];
@@ -58,6 +61,8 @@ beforeEach(async () => {
   process.env.FAKE_GH_DIR = dir;
   delete process.env.FAKE_GH_UNREACHABLE;
   delete process.env.FAKE_GH_NO_WRITE;
+  delete process.env.FAKE_GH_ANON;
+  delete process.env.FAKE_GH_ANON_STDOUT;
   delete process.env.FAKE_GH_FAIL_WRITE;
   resetTrustedToolCache();
 });
@@ -144,7 +149,25 @@ test("an unreachable repo fails before any login or write", async () => {
 
 test("read access is not treated as permission to write secrets", async () => {
   process.env.FAKE_GH_NO_WRITE = "repos/expo/expo ";
-  await expect(assertSecretsReachable(["expo/code-review-sessions", "expo/expo"])).rejects.toThrow(
-    /cannot set secrets in expo\/expo.*write access.*Nothing was changed/s,
+  const error = await assertSecretsReachable(["expo/code-review-sessions", "expo/expo"]).catch(
+    (caught: Error) => caught,
   );
+  expect(error).toBeInstanceOf(Error);
+  const message = (error as Error).message;
+  expect(message).toMatch(/cannot set secrets in expo\/expo.*write access.*Nothing was changed/s);
+  expect(message).not.toContain("gh auth login");
+});
+
+test("a logged-out gh is told to sign in, not to get write access", async () => {
+  for (const stdout of ["null", "empty"] as const) {
+    process.env.FAKE_GH_ANON = "repos/expo/expo ";
+    process.env.FAKE_GH_ANON_STDOUT = stdout;
+    const error = await assertSecretsReachable(["expo/expo"]).catch((caught: Error) => caught);
+    expect(error).toBeInstanceOf(Error);
+    const message = (error as Error).message;
+    expect(message).toContain("not signed in");
+    expect(message).toContain("gh auth login");
+    expect(message).toContain("Nothing was changed");
+    expect(message).not.toContain("write access");
+  }
 });

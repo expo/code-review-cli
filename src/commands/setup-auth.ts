@@ -166,12 +166,23 @@ export function opencodeLoginEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.P
 /**
  * The CI seed arguments, or null for the normal flow.
  * `--ci-store` selects the mode, so `--ci-target` without it is a mistake.
+ * Any other `--` flag is a usage error, including `--ci-store=<repo>`.
+ * A typo must not fall through to the local login or seed only some of the repos.
  */
 export function parseCiSeedArgs(argv: string[]): CiSeedRepos | null {
   let store: string | undefined;
   const targets: string[] = [];
   for (let index = 0; index < argv.length; index++) {
-    const flag = argv[index];
+    const flag = argv[index] ?? "";
+    if (
+      flag.startsWith("--") &&
+      flag !== "--ci-store" &&
+      flag !== "--ci-target" &&
+      flag !== "--yes" &&
+      flag !== "--help"
+    ) {
+      throw new Error(`Unknown argument: ${flag}`);
+    }
     if (flag !== "--ci-store" && flag !== "--ci-target") {
       continue;
     }
