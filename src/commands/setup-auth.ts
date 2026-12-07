@@ -384,9 +384,7 @@ export function ciSeedShortLivedAccessWarning(
 ): string {
   const expires = jwtExpiryMs(access);
   const when =
-    expires === null
-      ? "soon"
-      : `in ${Math.max(1, Math.round((expires - now) / 60_000))} minute(s)`;
+    expires === null ? "soon" : `in ${Math.max(1, Math.round((expires - now) / 60_000))} minute(s)`;
   return (
     `${CI_ACCESS_SECRET}'s SuperGrok access token expires ${when}. ` +
     "A pass that is still running then fails, because the review cannot renew the token. " +
