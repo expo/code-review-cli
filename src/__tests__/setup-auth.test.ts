@@ -1,9 +1,13 @@
+import { spawn } from "node:child_process";
 import { test, expect } from "bun:test";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 import {
+  parseCiSeedArgs,
+  superGrokLoginInTemporaryStore,
   planFromAuth,
   exportLine,
   opencodeAuthJsonPath,
@@ -13,6 +17,8 @@ import {
   setupAuthCommand,
   superGrokTokenComplaint,
   superGrokLoginExportError,
+  ciSeedRejectedAccessError,
+  ciSeedShortLivedAccessWarning,
   SUPERGROK_LOGIN_ARGS,
 } from "../commands/setup-auth.js";
 import { CONFIG_DIRNAME } from "../config/load.js";
@@ -123,6 +129,47 @@ test("plan: a non-xai entry that names an xAI credential is refused", () => {
   ]);
   expect(oauth.chatgptLogin).toBeUndefined();
   expect(oauth.refused.join("\n")).toContain("xai's");
+});
+
+test("plan: the SuperGrok refresh token env is refused for every provider", () => {
+  const openai = planFromAuth([
+    { provider: "openai", mode: "oauth", tokenEnv: "XAI_OAUTH_REFRESH_TOKEN" },
+  ]);
+  expect(openai.chatgptLogin).toBeUndefined();
+  expect(openai.refused[0]).toContain("access token only");
+
+  const xai = planFromAuth([
+    { provider: "xai", mode: "oauth", tokenEnv: "XAI_OAUTH_REFRESH_TOKEN" },
+  ]);
+  expect(xai.grokLogin).toBeUndefined();
+  expect(xai.refused[0]).toContain("access token only");
+});
+
+test("a refused CI seed token does not reuse the local setup-auth instructions", () => {
+  const message = ciSeedRejectedAccessError({
+    store: "expo/code-review-sessions",
+    targets: ["expo/expo"],
+  });
+  expect(message).toContain("Nothing was written");
+  expect(message).toContain("temporary login was discarded");
+  expect(message).toContain(
+    "ecr setup-auth --ci-store expo/code-review-sessions --ci-target expo/expo",
+  );
+  expect(message).not.toContain("OpenCode's store");
+  expect(message).not.toContain("export");
+});
+
+test("a short-lived CI access token warns with the CI seed command", () => {
+  const access = superGrokJwt(90 * 60);
+  const warning = ciSeedShortLivedAccessWarning(
+    { store: "expo/code-review-sessions", targets: ["expo/expo"] },
+    access,
+  );
+  expect(warning).toContain("expires in 90 minute(s)");
+  expect(warning).toContain(
+    "ecr setup-auth --ci-store expo/code-review-sessions --ci-target expo/expo",
+  );
+  expect(warning).not.toContain("`ecr setup-auth`");
 });
 
 test("plan: a forbidden token env is refused instead of a success checkmark", () => {
@@ -300,3 +347,209 @@ test("opencode auth.json path honors XDG_DATA_HOME and falls back to ~/.local/sh
   );
   expect(opencodeAuthJsonPath({})).toContain("/.local/share/opencode/auth.json");
 });
+
+test("--ci-store selects the CI seed, and --ci-target may repeat", () => {
+  expect(parseCiSeedArgs([])).toBeNull();
+  expect(parseCiSeedArgs(["--yes"])).toBeNull();
+  expect(parseCiSeedArgs(["--ci-store", "expo/code-review-sessions"])).toEqual({
+    store: "expo/code-review-sessions",
+    targets: [],
+  });
+  expect(
+    parseCiSeedArgs([
+      "--yes",
+      "--ci-target",
+      "expo/expo",
+      "--ci-store",
+      "expo/code-review-sessions",
+      "--ci-target",
+      "expo/eas-cli",
+      "--ci-target",
+      "expo/expo",
+    ]),
+  ).toEqual({ store: "expo/code-review-sessions", targets: ["expo/expo", "expo/eas-cli"] });
+});
+
+test("a CI seed flag with a missing or bad repository is a usage error", () => {
+  expect(() => parseCiSeedArgs(["--ci-target", "expo/expo"])).toThrow(/needs --ci-store/);
+  expect(() => parseCiSeedArgs(["--ci-store"])).toThrow(/--ci-store needs a repository/);
+  expect(() => parseCiSeedArgs(["--ci-store", "--yes"])).toThrow(/--ci-store needs a repository/);
+  expect(() => parseCiSeedArgs(["--ci-store", "a/b", "--ci-store", "c/d"])).toThrow(/one time/);
+  expect(() => parseCiSeedArgs(["--ci-store", "not-a-repo"])).toThrow(/<owner>\/<repo>/);
+  expect(() => parseCiSeedArgs(["--ci-store", "a/b", "--ci-target", "x"])).toThrow(
+    /<owner>\/<repo>/,
+  );
+});
+
+test("an unknown CI seed flag is a usage error", () => {
+  expect(() => parseCiSeedArgs(["--ci-targets", "expo/expo"])).toThrow(
+    "Unknown argument: --ci-targets",
+  );
+  expect(() => parseCiSeedArgs(["--ci-store=expo/code-review-sessions"])).toThrow(
+    "Unknown argument: --ci-store=expo/code-review-sessions",
+  );
+  expect(() =>
+    parseCiSeedArgs(["--ci-store", "expo/code-review-sessions", "--ci-target=expo/expo"]),
+  ).toThrow("Unknown argument: --ci-target=expo/expo");
+  expect(() => parseCiSeedArgs(["--yes=1"])).toThrow("Unknown argument: --yes=1");
+});
+
+// Stands in for `opencode auth login`: records how it was called, then acts on FAKE_OPENCODE_MODE.
+const FAKE_OPENCODE = `#!/bin/sh
+{
+  echo "argv=$*"
+  echo "data=$XDG_DATA_HOME"
+  echo "project_config_off=$OPENCODE_DISABLE_PROJECT_CONFIG"
+} > "$FAKE_OPENCODE_DIR/call.log"
+[ "$FAKE_OPENCODE_MODE" = "fail" ] && exit 3
+[ "$FAKE_OPENCODE_MODE" = "nothing" ] && exit 0
+mkdir -p "$XDG_DATA_HOME/opencode"
+if [ "$FAKE_OPENCODE_MODE" = "norefresh" ]; then
+  printf '{"xai":{"type":"oauth","access":"eyJ.SEED.sig","refresh":"","expires":1}}' > "$XDG_DATA_HOME/opencode/auth.json"
+else
+  printf '{"xai":{"type":"oauth","access":"eyJ.SEED.sig","refresh":"SEED-REFRESH","expires":1}}' > "$XDG_DATA_HOME/opencode/auth.json"
+fi
+`;
+
+async function withFakeOpencode(
+  mode: string,
+  body: (cli: string, callLog: () => Promise<Record<string, string>>) => Promise<void>,
+): Promise<void> {
+  const dir = await mkdtemp(path.join(tmpdir(), "ecr-fake-opencode-"));
+  const cli = path.join(dir, "opencode");
+  await writeFile(cli, FAKE_OPENCODE, "utf8");
+  await chmod(cli, 0o755);
+  const saved = {
+    dir: process.env.FAKE_OPENCODE_DIR,
+    mode: process.env.FAKE_OPENCODE_MODE,
+    xdg: process.env.XDG_DATA_HOME,
+  };
+  process.env.FAKE_OPENCODE_DIR = dir;
+  process.env.FAKE_OPENCODE_MODE = mode;
+  try {
+    await body(cli, async () =>
+      Object.fromEntries(
+        (await readFile(path.join(dir, "call.log"), "utf8"))
+          .split("\n")
+          .filter(Boolean)
+          .map((line) => line.split(/=(.*)/s).slice(0, 2) as [string, string]),
+      ),
+    );
+    // The login must not move this process to the temporary store.
+    expect(process.env.XDG_DATA_HOME).toBe(saved.xdg);
+  } finally {
+    for (const [name, value] of [
+      ["FAKE_OPENCODE_DIR", saved.dir],
+      ["FAKE_OPENCODE_MODE", saved.mode],
+    ] as const) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+test("the CI login runs in a store of its own and deletes that store", async () => {
+  await withFakeOpencode("ok", async (cli, callLog) => {
+    expect(await superGrokLoginInTemporaryStore(cli)).toEqual({
+      access: "eyJ.SEED.sig",
+      refresh: "SEED-REFRESH",
+    });
+    const call = await callLog();
+    expect(call.argv).toBe("auth login -p xai -m SuperGrok Subscription");
+    expect(call.project_config_off).toBe("1");
+    expect(path.basename(call.data!)).toMatch(/^ecr-ci-seed-/);
+    await expect(stat(call.data!)).rejects.toThrow();
+  });
+});
+
+test("a CI login that fails or stores no token pair changes nothing and leaves no store", async () => {
+  for (const [mode, message] of [
+    ["fail", /exited with 3; nothing was changed/],
+    ["nothing", /stored no SuperGrok access and refresh token/],
+    ["norefresh", /stored no SuperGrok access and refresh token/],
+  ] as const) {
+    await withFakeOpencode(mode, async (cli, callLog) => {
+      await expect(superGrokLoginInTemporaryStore(cli)).rejects.toThrow(message);
+      await expect(stat((await callLog()).data!)).rejects.toThrow();
+    });
+  }
+});
+
+/** Wait until `file` exists and return its contents. */
+async function waitForFile(file: string): Promise<string> {
+  const started = Date.now();
+  while (Date.now() - started < 10_000) {
+    try {
+      return await readFile(file, "utf8");
+    } catch {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  }
+  throw new Error(`timed out waiting for ${file}`);
+}
+
+/**
+ * The login child sleeps after writing the refresh token.
+ * Signaling its process group is what a terminal interrupt does during spawnSync.
+ */
+async function expectStoreDeletedOnSignal(signal: NodeJS.Signals): Promise<void> {
+  const dir = await mkdtemp(path.join(tmpdir(), "ecr-ci-seed-signal-"));
+  const cli = path.join(dir, "opencode");
+  const dataFile = path.join(dir, "data-home");
+  const script = path.join(dir, "parent.ts");
+  const setupAuth = fileURLToPath(new URL("../commands/setup-auth.ts", import.meta.url));
+  await writeFile(
+    cli,
+    `#!/bin/sh
+mkdir -p "$XDG_DATA_HOME/opencode"
+printf '%s\\n' '{"xai":{"type":"oauth","access":"eyJ.SEED.sig","refresh":"SEED-REFRESH"}}' > "$XDG_DATA_HOME/opencode/auth.json"
+printf '%s\\n' "$XDG_DATA_HOME" > ${JSON.stringify(dataFile)}
+sleep 30
+`,
+    "utf8",
+  );
+  await chmod(cli, 0o755);
+  await writeFile(
+    script,
+    `import { superGrokLoginInTemporaryStore } from ${JSON.stringify(setupAuth)};\n` +
+      `await superGrokLoginInTemporaryStore(${JSON.stringify(cli)});\n`,
+    "utf8",
+  );
+  const parent = spawn(process.execPath, [script], {
+    detached: true,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let stderr = "";
+  parent.stderr?.on("data", (chunk: Buffer | string) => {
+    stderr += String(chunk);
+  });
+  try {
+    const dataHome = (await waitForFile(dataFile)).trim();
+    expect(await readFile(path.join(dataHome, "opencode", "auth.json"), "utf8")).toContain(
+      "SEED-REFRESH",
+    );
+    const exited = new Promise<number | null>((resolve) => parent.once("exit", resolve));
+    process.kill(-(parent.pid as number), signal);
+    const code = await exited;
+    expect(code, stderr).not.toBeNull();
+    await expect(stat(dataHome)).rejects.toThrow();
+  } finally {
+    if (parent.pid !== undefined && parent.exitCode === null && !parent.killed) {
+      try {
+        process.kill(-parent.pid, "SIGKILL");
+      } catch {
+        // The process group is already gone.
+      }
+    }
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+test("an interrupt during the CI login deletes the temporary store", async () => {
+  await expectStoreDeletedOnSignal("SIGINT");
+}, 20_000);
+
+test("a hangup during the CI login deletes the temporary store", async () => {
+  await expectStoreDeletedOnSignal("SIGHUP");
+}, 20_000);

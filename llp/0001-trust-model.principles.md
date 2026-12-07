@@ -108,7 +108,10 @@ token to a foreign provider [observed] (`src/core/auth.ts` `ANTHROPIC_TOKEN_ENVS
 `XAI_OAUTH_ACCESS_TOKEN` belongs to `xai` the same way (`XAI_TOKEN_ENVS`).
 `XAI_API_KEY` belongs to `xai` through `PROVIDER_KEY_ENV`. A non-xai entry that
 names either is refused, and `upstream: "xai"` does not make another provider id
-an owner. `CODEX_OAUTH_ACCESS_TOKEN` and `CODEX_OAUTH_REFRESH_TOKEN` belong to
+an owner. `XAI_OAUTH_REFRESH_TOKEN` is refused for every provider, including
+`xai`. A review uses the access token only. An MCP server token env cannot
+name it either. An openai entry that named the
+refresh token would stage it as OpenAI's refresh token. `CODEX_OAUTH_ACCESS_TOKEN` and `CODEX_OAUTH_REFRESH_TOKEN` belong to
 `openai` (`CODEX_OAUTH_TOKEN_ENVS`): a ChatGPT access token is a JWT, so the xAI
 shape check alone would accept it. Only an api-key alias may borrow its
 upstream's key. An oauth entry never does, because it is staged under its own

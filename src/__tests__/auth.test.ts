@@ -628,6 +628,17 @@ test("an xAI JWT with a couple of hours left warns and still runs", () => {
   expect(r.warning).toContain("expires in");
 });
 
+test("the SuperGrok refresh token is not a review credential for any provider", () => {
+  for (const provider of ["xai", "openai"]) {
+    const refused = checkProviderAuth(
+      cfg({ mode: "oauth", provider, tokenEnv: "XAI_OAUTH_REFRESH_TOKEN" }),
+      { XAI_OAUTH_REFRESH_TOKEN: "r".repeat(80) },
+    );
+    expect(refused.ok).toBe(false);
+    expect(refused.detail).toContain("access token only");
+  }
+});
+
 test("XAI_API_KEY and XAI_OAUTH_ACCESS_TOKEN belong to xai", () => {
   const key = checkProviderAuth(
     cfg({ mode: "api-key", provider: "openai", tokenEnv: "XAI_API_KEY" }),
