@@ -7,6 +7,8 @@ import type { AuthConfigEntry, LoadedConfig } from "../config/schema.js";
 
 export interface PreparedAuth {
   cleanup: () => Promise<void>;
+  /** Warnings about a staged oauth token, such as one that lapses soon. The run prints them. */
+  warnings: string[];
 }
 
 /** Env var each provider's SDK reads for an API key (x-api-key style). */
@@ -16,6 +18,7 @@ const PROVIDER_KEY_ENV: Record<string, string> = {
   google: "GOOGLE_GENERATIVE_AI_API_KEY",
   openrouter: "OPENROUTER_API_KEY",
   meta: "META_API_KEY",
+  xai: "XAI_API_KEY",
 };
 
 /**
@@ -37,8 +40,26 @@ const ANTHROPIC_TOKEN_ENVS: Record<string, string> = {
   CLAUDE_CODE_REVIEW_SHARED_API_TOKEN: "anthropic",
 };
 
-/** The env vars `ecr setup-auth` exports for a Codex (ChatGPT) subscription login. */
-const CODEX_OAUTH_TOKEN_ENVS = ["CODEX_OAUTH_ACCESS_TOKEN", "CODEX_OAUTH_REFRESH_TOKEN"];
+/**
+ * SuperGrok access-token env. It belongs to xai the way CLAUDE_CODE_OAUTH_TOKEN
+ * belongs to anthropic: a non-xai entry that names it is refused.
+ * XAI_API_KEY is owned through PROVIDER_KEY_ENV, so it is not repeated here.
+ * The review stages this value into the isolated auth.json.
+ * It is never copied into XAI_API_KEY: an api-key entry that names it is refused.
+ */
+const XAI_TOKEN_ENVS: Record<string, string> = {
+  XAI_OAUTH_ACCESS_TOKEN: "xai",
+};
+
+/**
+ * The env vars `ecr setup-auth` exports for a Codex (ChatGPT) subscription login.
+ * They belong to openai.
+ * Without an owner, an xai oauth entry could name one: a ChatGPT access token is a JWT too.
+ */
+const CODEX_OAUTH_TOKEN_ENVS: Record<string, string> = {
+  CODEX_OAUTH_ACCESS_TOKEN: "openai",
+  CODEX_OAUTH_REFRESH_TOKEN: "openai",
+};
 
 /**
  * Every env var that can hold a model provider credential.
@@ -47,7 +68,8 @@ const CODEX_OAUTH_TOKEN_ENVS = ["CODEX_OAUTH_ACCESS_TOKEN", "CODEX_OAUTH_REFRESH
 export const MODEL_CREDENTIAL_ENVS: ReadonlySet<string> = new Set([
   ...Object.values(PROVIDER_KEY_ENV),
   ...Object.keys(ANTHROPIC_TOKEN_ENVS),
-  ...CODEX_OAUTH_TOKEN_ENVS,
+  ...Object.keys(XAI_TOKEN_ENVS),
+  ...Object.keys(CODEX_OAUTH_TOKEN_ENVS),
 ]);
 
 /**
@@ -124,7 +146,10 @@ export function checkOauthTokenShape(
   tokenEnv: string,
 ): AuthReadiness {
   const ok = { ok: true, detail: `oauth for ${provider}; token env ${tokenEnv} is set` };
-  const fix = `Re-generate it with \`claude setup-token\` and set ${tokenEnv} to the full value.`;
+  const fix =
+    provider === "xai"
+      ? `Run \`ecr setup-auth\` and set ${tokenEnv} to the SuperGrok access token.`
+      : `Re-generate it with \`claude setup-token\` and set ${tokenEnv} to the full value.`;
   if (token !== token.trim()) {
     return {
       ok: false,
@@ -165,6 +190,51 @@ export function checkOauthTokenShape(
       }
     }
     return { ...ok, detail: `oauth for ${provider}; token env ${tokenEnv} is set` };
+  }
+
+  // SuperGrok reviews stage a JWT access token with an empty refresh.
+  // An opaque value is the refresh token, and this run must not consume it.
+  // Inside 120s the CLI would try to refresh, and the isolated entry cannot.
+  // @ref LLP 0003#credential-resolution-and-forwarding [implements] — xAI oauth accepts a JWT access token only; opaque values and tokens inside the 120s refresh skew fail before any pass
+  if (provider === "xai") {
+    if (!isJwtAccessToken(token)) {
+      return {
+        ok: false,
+        detail:
+          `${tokenEnv} holds an opaque xAI token. ` +
+          `auth.mode "oauth" for xai needs the SuperGrok access token (a JWT). ` +
+          `Run \`ecr setup-auth\` and export the access token. ` +
+          `The refresh token stays in OpenCode's store.`,
+      };
+    }
+    const expires = jwtExpiryMs(token);
+    if (expires !== null) {
+      const remainingMs = expires - Date.now();
+      if (remainingMs <= 120_000) {
+        const why =
+          remainingMs <= 0
+            ? `EXPIRED ${Math.max(1, Math.ceil(-remainingMs / 60_000))} minute(s) ago`
+            : "expires within 120 seconds";
+        return {
+          ok: false,
+          detail:
+            `${tokenEnv} holds a SuperGrok access token that ${why}. ` +
+            `The review stages it with an empty refresh token, so OpenCode cannot renew it. ` +
+            `Mint a fresh one with \`ecr setup-auth\` and update ${tokenEnv}.`,
+        };
+      }
+      if (remainingMs < 2 * 3_600_000) {
+        return {
+          ...ok,
+          warning:
+            `${tokenEnv}'s SuperGrok access token expires in ` +
+            `${Math.max(1, Math.round(remainingMs / 60_000))} minute(s). ` +
+            `A pass that is still running then fails, because the review cannot renew the token. ` +
+            `Re-mint it soon (\`ecr setup-auth\`).`,
+        };
+      }
+    }
+    return ok;
   }
 
   // Only anthropic's formats are known well enough to say anything about.
@@ -211,6 +281,60 @@ export function checkOauthTokenShape(
   return ok;
 }
 
+/**
+ * Why this entry is refused before the env value is read.
+ * setup-auth prints the same text and does not offer an export line.
+ * A missing credential is not one of these: that still has a setup step.
+ * Null when the entry can be satisfied by setting or minting a credential.
+ */
+export function authShapeRefusal(
+  entry: Pick<AuthConfigEntry, "mode" | "provider" | "tokenEnv" | "upstream">,
+): string | null {
+  const { mode, provider, tokenEnv, upstream } = entry;
+  if (!tokenEnv) {
+    return null;
+  }
+  if (FORBIDDEN_TOKEN_ENVS.has(tokenEnv)) {
+    return (
+      `auth.tokenEnv is "${tokenEnv}", a well-known non-provider secret; refusing to ` +
+      `forward it to the model provider (that would leak it). Point auth.tokenEnv at a ` +
+      `token minted for the provider instead.`
+    );
+  }
+
+  // A well-known provider key env may only feed THAT provider. The tokenEnv guard
+  // locks which env names are forwarded, but not where they go — without this, a
+  // PR-supplied auth entry could keep the locked name (e.g. OPENAI_API_KEY) and
+  // point its provider/upstream somewhere else, sending one provider's key to a
+  // different provider.
+  const keyOwner =
+    Object.entries(PROVIDER_KEY_ENV).find(([, envName]) => envName === tokenEnv)?.[0] ??
+    ANTHROPIC_TOKEN_ENVS[tokenEnv] ??
+    XAI_TOKEN_ENVS[tokenEnv] ??
+    CODEX_OAUTH_TOKEN_ENVS[tokenEnv];
+  // Only an api-key alias may borrow its upstream's key: an oauth entry is staged under `provider`.
+  // An xai alias gets the openai-compatible SDK and no host, so it cannot reach xAI at all.
+  const viaAlias = mode === "api-key" && keyOwner !== "xai" && keyOwner === upstream;
+  if (keyOwner && keyOwner !== provider && !viaAlias) {
+    return (
+      `auth for ${provider} names tokenEnv "${tokenEnv}", which is ${keyOwner}'s ` +
+      `well-known credential env — refusing to send one provider's credential to another. ` +
+      `Use a credential minted for ${provider}${upstream ? ` (upstream ${upstream})` : ""}, ` +
+      `or fix the provider/upstream mapping.`
+    );
+  }
+  // "api-key" is the schema default, so an xai entry that forgot `"mode": "oauth"` lands here.
+  // Refuse it before the access token is sent as an API key with no expiry check.
+  if (mode === "api-key" && XAI_TOKEN_ENVS[tokenEnv]) {
+    return (
+      `auth for ${provider} names tokenEnv "${tokenEnv}", the SuperGrok access token env, ` +
+      `but auth.mode is "api-key" (the default). Set "mode": "oauth" for ${provider}, ` +
+      `or point tokenEnv at an xAI API key (XAI_API_KEY).`
+    );
+  }
+  return null;
+}
+
 // @ref LLP 0003#credential-resolution-and-forwarding [implements] — two deny checks: FORBIDDEN_TOKEN_ENVS refuses well-known unrelated secrets; the cross-provider ownership guard refuses a non-anthropic entry naming an ANTHROPIC_TOKEN_ENVS var
 /**
  * Decide whether ONE configured credential is usable, WITHOUT mutating the
@@ -222,35 +346,9 @@ export function checkAuthEntry(
 ): AuthReadiness {
   const { mode, provider, tokenEnv, upstream } = entry;
 
-  if (tokenEnv && FORBIDDEN_TOKEN_ENVS.has(tokenEnv)) {
-    return {
-      ok: false,
-      detail:
-        `auth.tokenEnv is "${tokenEnv}", a well-known non-provider secret; refusing to ` +
-        `forward it to the model provider (that would leak it). Point auth.tokenEnv at a ` +
-        `token minted for the provider instead.`,
-    };
-  }
-
-  // A well-known provider key env may only feed THAT provider. The tokenEnv guard
-  // locks which env names are forwarded, but not where they go — without this, a
-  // PR-supplied auth entry could keep the locked name (e.g. OPENAI_API_KEY) and
-  // point its provider/upstream somewhere else, sending one provider's key to a
-  // different provider.
-  if (tokenEnv) {
-    const keyOwner =
-      Object.entries(PROVIDER_KEY_ENV).find(([, env]) => env === tokenEnv)?.[0] ??
-      ANTHROPIC_TOKEN_ENVS[tokenEnv];
-    if (keyOwner && keyOwner !== provider && keyOwner !== upstream) {
-      return {
-        ok: false,
-        detail:
-          `auth for ${provider} names tokenEnv "${tokenEnv}", which is ${keyOwner}'s ` +
-          `well-known credential env — refusing to send one provider's credential to another. ` +
-          `Use a credential minted for ${provider}${upstream ? ` (upstream ${upstream})` : ""}, ` +
-          `or fix the provider/upstream mapping.`,
-      };
-    }
+  const shapeRefusal = authShapeRefusal(entry);
+  if (shapeRefusal) {
+    return { ok: false, detail: shapeRefusal };
   }
 
   // anthropic is ALWAYS served by the Claude Code CLI (engine inferred from the
@@ -352,6 +450,14 @@ export function checkAuthEntry(
     return {
       ok: true,
       detail: `api-key for ${provider}; no tokenEnv configured and no known key env — relying on OpenCode's own login`,
+    };
+  }
+  // An xai entry with no tokenEnv meant "OpenCode's own xAI login" before XAI_API_KEY had an owner.
+  // Keep that reading, so those configs still run.
+  if (!tokenEnv && provider === "xai") {
+    return {
+      ok: true,
+      detail: `api-key for xai; no tokenEnv configured and ${providerKeyEnv} is not set — relying on OpenCode's own login`,
     };
   }
   const names = [tokenEnv, providerKeyEnv].filter(Boolean).join(" or ");
@@ -512,7 +618,7 @@ export function oauthAuthJsonEntry(
  */
 // @ref LLP 0003#credential-resolution-and-forwarding [implements] — stages all OAuth credentials into one isolated auth.json under a temp XDG_DATA_HOME; anthropic never passes through this path (its credential goes straight into startClaudeCode's child env)
 export async function prepareAuth(config: LoadedConfig): Promise<PreparedAuth> {
-  const noop: PreparedAuth = { cleanup: async () => {} };
+  const noop: PreparedAuth = { cleanup: async () => {}, warnings: [] };
 
   // REVIEWER_MODEL is an explicit "use this model with my own creds" override — a
   // common local case (e.g. the repo config targets a CI credential, but a dev
@@ -537,6 +643,7 @@ export async function prepareAuth(config: LoadedConfig): Promise<PreparedAuth> {
   // forwarding it here would reintroduce the exact secret-forwarding it prevents.
   const inUse = providersInUse(config);
   const authJson: Record<string, unknown> = {};
+  const warnings: string[] = [];
   for (const entry of config.auth) {
     const { mode, provider, tokenEnv, upstream } = entry;
     if (inUse && !inUse.has(provider)) {
@@ -561,12 +668,17 @@ export async function prepareAuth(config: LoadedConfig): Promise<PreparedAuth> {
     }
     // oauth — checkProviderAuth guarantees tokenEnv is set and present; read
     // defensively so TypeScript narrows and this stays correct if called directly.
-    if (!value) {
+    if (!tokenEnv || !value) {
       throw new Error(
         `auth mode "oauth" for ${provider} requires tokenEnv to name a set OAuth token env.`,
       );
     }
     authJson[provider] = oauthAuthJsonEntry(provider, value);
+    // A staged token cannot be renewed mid-run, so the run itself must say when one lapses soon.
+    const { warning } = checkOauthTokenShape(provider, value, tokenEnv);
+    if (warning) {
+      warnings.push(warning);
+    }
   }
 
   if (Object.keys(authJson).length === 0) {
@@ -582,5 +694,6 @@ export async function prepareAuth(config: LoadedConfig): Promise<PreparedAuth> {
     cleanup: async () => {
       await rm(dir, { recursive: true, force: true });
     },
+    warnings,
   };
 }
