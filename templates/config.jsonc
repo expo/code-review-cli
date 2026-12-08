@@ -18,6 +18,8 @@
   // `anthropic/…`, `openai/…` (or an `upstream: "openai"` alias), Gemini 3 and later
   // (low, medium or high only) and `xai/…` models; other models get no level. A model
   // can ignore a level, or its provider can reject it. README: "effort".
+  // `extends: correctness` in an agent file with no body runs that agent's prompt as a
+  // second agent, on the file's own `model` and `effort`. README: "extends".
 
   // @ref LLP 0009#config-and-prompt-templates [implements] — suggestions off by default, not a schema limit
   "policy": {

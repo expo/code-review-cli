@@ -254,8 +254,8 @@ exists in the repo **must** be a ref, because stale citations are exactly the on
 nobody annotated. A trailing-slash name like `ios/` that exists only inside packages
 reads as "each package's `ios/`" and is left alone. Mark the rare false positive once with
 `<!-- @ref-ignore knex.raw() -->`. Refs are always repo-root-relative, including in
-a scope's own setup dir, and config declarations (`enforceAgents` ids, scope
-directories and globs) are checked too.
+a scope's own setup dir, and config declarations (`enforceAgents` ids, agent `extends`
+values, scope directories and globs) are checked too.
 
 Two run points:
 
@@ -621,6 +621,29 @@ mention:
 - An invalid `mention` (not a list or an empty list) is ignored. An entry that is
   not a login or team is left out, and the agent still mentions the others. Either
   way the review names the agent file and the fix under **Review setup**.
+
+`extends` runs one agent's prompt on a second model. The file holds only frontmatter
+and names the agent file to reuse:
+
+```markdown
+---
+extends: correctness
+model: xai/grok-5
+effort: medium
+---
+```
+
+- The file is a normal agent with its own id (its file name). `--agents`,
+  `preCheckAgents` and `mcpServers.*.agents` name it separately from its base.
+- It takes the prompt and the other keys from the base, and a key it sets itself
+  wins. A file that sets `model` does not take the base's `effort` or `temperature`.
+- The base must be in the same `agents/` directory and must not have `extends` itself.
+- An `extends` that names no such file is listed under **Review setup**, and that
+  agent does not run. `ecr ref-check` fails on it.
+- Each file adds one pass per chunk. `REVIEWER_MODEL` replaces every agent's model, so
+  do not combine the two.
+
+Full detail: [LLP 0006](./llp/0006-config-schema-loading-routing.explainer.md#agent-extends).
 
 For a real-world example, see eas-cli's
 [`.expo-agents/code-review/`](https://github.com/expo/eas-cli/tree/main/.expo-code-review)

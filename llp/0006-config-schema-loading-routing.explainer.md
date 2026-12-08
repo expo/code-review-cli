@@ -253,6 +253,77 @@ correctness reviewer ended a pass after a median of 8 turns [observed].
   scope's own files (`mention` has the same gap). The shared frontmatter reader strips an unmatched
   quote (`effort: "max` loads as `max`).
 
+## Agent `extends`
+
+An agent file may set `extends: <agent id>` to run another file's prompt on a second model or
+level. A repo could already do this by copying the file; `extends` only removes the copied prompt
+text. It is a loader feature on purpose. Both engines keep one model and one level per agent id
+[observed: `buildEngineMap`, `buildOpencodeConfig`, `buildAgentEfforts`], so a list of models in
+one file would need a hidden agent id per model, and `--agents`, `preCheckAgents`,
+`defaults.enforceAgents` and `mcpServers.*.agents` would each have to learn those ids. A file with
+`extends` is a normal agent with its own file-name id instead, and nothing outside `loadConfigDir`
+changes [observed: `load.ts` `extendAgent`].
+
+- **The base gives the prompt and the settings.** The file takes the base's prompt text,
+  `description`, `alwaysRun`, `paths` and `mention`. A key the file sets itself wins.
+- **A model and its level stay together.** A file that sets `model` uses its own `effort` and
+  `temperature` and takes neither from the base: a level tuned for one model must not move to
+  another, where it can cost more or be rejected. A file that sets no `model` runs on the base's
+  model, and takes `effort` and `temperature` from the base unless it sets them, so the same model
+  at a second level needs only `extends` and `effort`.
+- **Presence decides, not validity.** An invalid `paths`, `mention` or `effort` in the file does
+  not fall back to the base's value. Its warning already says what the agent does without the
+  value (reviews every change, mentions no one, runs at the default), and the load must match it.
+  `temperature` has no such warning, so an invalid one counts as not set and the base's value
+  stays.
+- **One level, same directory.** The base is looked up among the ids already read from the same
+  `agents/` directory, so no path from frontmatter is ever read, and a scope's file can only
+  extend a file of that scope. The base must not have `extends` itself.
+- **An unusable `extends` is a setup warning, and the agent does not run.** That covers an empty
+  value, an unknown id, the file's own id, a base with `extends`, and a value with a trailing
+  `# comment`. The loader does not guess which prompt the author meant, so it leaves the agent out
+  even when the file has text of its own, and a load error would stop every review in the repo
+  (see `paths` above). The warning does not repeat the value. The file's `paths`, `mention` and
+  `effort` warnings are not reported with it, because they say what a running agent does. A setup
+  in which every file has `extends` has no agent to run, so it fails at load like an empty
+  `agents/`.
+- **A file that config names must load.** An agent left out is not in the roster, so
+  `preCheckAgents` and `defaults.enforceAgents` see an unknown id. The `preCheckAgents` warning
+  says that the file does not run, not that it is missing. For `enforceAgents` an unknown id still
+  stops every routed review [observed: `runRoutedCi`, `loadScopeConfig`]: the root's guarantee
+  must not degrade to a run without the agent. So `ecr ref-check` applies the loader's rule and
+  fails on an unusable `extends` before it merges
+  ([LLP 0012](0012-config-ref-integrity.explainer.md#structural-refs-need-no-annotation))
+  [observed: `agentExtendsIssue`].
+- **A frontmatter that is not read is named.** A file with `extends` is all frontmatter, so a
+  missing closing `---` is easy to write. The parser then reads no key, and the file loads as an
+  ordinary agent with its own text as the prompt, first in the roster when its name sorts first.
+  An opening `---` with a key below it and no closing line is a setup warning for any prompt
+  file, and it and the frontmatter-below-the-first-line warning add a sentence when the unread
+  frontmatter has `extends`. The file still loads as before
+  [observed: `unclosedFrontmatter`, `hiddenFrontmatter`].
+- **Body text is a setup warning.** The loader ignores it and uses the base's prompt, so a prompt
+  written in the wrong file is named, not silently dropped.
+- **Files with `extends` go last in the roster.** `correctness-grok.md` sorts before
+  `correctness.md`, and the cross-file, verifier, adjudicator and stack-verifier passes run on
+  `config.agents[0]`'s model [observed: `buildEngineMap`]. Appending them keeps `agents[0]` a file
+  with its own prompt, so adding a file with `extends` never changes the model of those passes.
+  The rule orders one directory's roster. An enforced root agent still replaces a same-id scope
+  agent in place, as it did before `extends` [observed: `loadScopeConfig`].
+- **`extends` in `coordinator.md` or `shared.md` is a setup warning**, like `effort` there.
+- **No new `LoadedAgent` field.** The result is a plain `LoadedAgent`, and a setup without
+  `extends` loads the same objects as before, so its review-cache key does not change.
+- **Not handled here.** `REVIEWER_MODEL` replaces every agent's model, so a base and the files
+  that extend it all run on the same one (each keeps its level). The router sees the same
+  description for all of them and picks each id on its own. A failed pass of one adds the usual
+  coverage note even when the base reviewed the same files. Two models can report one problem in
+  different words, and only the coordinator merges them. A file inherits `mention`, so it and its
+  base can each add a mention line for the same people. A scope's file extends the scope's own
+  file even when the root enforces that id: the enforced root agent still runs with the root
+  prompt, and the file with `extends` keeps the scope's prompt, like any agent a scope adds. A
+  missing credential or an unknown model id for the file's provider stops the review before any
+  pass, as for any agent [observed: `prepareAuth`, `assertModelsResolvable`].
+
 ## Budgets and Chunking Defaults
 
 `budget.totalPassesMinutes` defaults to 55, not the scaffolded workflow's full 90-minute timeout,

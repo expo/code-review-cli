@@ -7,7 +7,9 @@ import path from "node:path";
 import {
   CONFIG_DIRNAME,
   LEGACY_CONFIG_DIRNAME,
+  agentExtendsIssue,
   configDirFor,
+  parseFrontmatter,
   stripJsonComments,
   stripTrailingCommas,
 } from "../config/load.js";
@@ -625,14 +627,14 @@ function stringArray(value: unknown): string[] {
 // @ref LLP 0012#structural-refs-need-no-annotation [implements] — ids and scope dirs are refs the config already declares
 /**
  * Refs the config declares structurally, so they are checked without an annotation:
- * every `enforceAgents` id must have a root `agents/<id>.md`, every scope must point
- * at a real setup dir, and every scope glob must match at least one tracked file (a
- * glob matching nothing means those prompts review nothing).
+ * every `enforceAgents` id must have a root `agents/<id>.md` that loads, every scope
+ * must point at a real setup dir, and every scope glob must match at least one tracked
+ * file (a glob matching nothing means those prompts review nothing).
  */
 async function checkRoutingManifest(
   file: string,
   index: RepoIndex,
-  rootAgentIds: Set<string>,
+  rootAgents: ReadonlyMap<string, AgentFile>,
 ): Promise<RefProblem[]> {
   const problems: RefProblem[] = [];
   const relative = fileLabel(index.root, path.dirname(file), file);
@@ -695,26 +697,99 @@ async function checkRoutingManifest(
   }
 
   for (const id of enforced) {
-    if (!rootAgentIds.has(id)) {
+    if (!rootAgents.has(id)) {
       problems.push({
         file: relative,
         line: 1,
         kind: "structural",
         problem: `enforceAgents names "${id}", but the root setup has no agents/${id}.md`,
       });
+    } else if (agentExtendsProblem(id, rootAgents)) {
+      // The loader leaves this agent out, and `ecr ci` then skips the whole routed run.
+      problems.push({
+        file: relative,
+        line: 1,
+        kind: "structural",
+        problem: `enforceAgents names "${id}", but agents/${id}.md does not load because of its \`extends\``,
+      });
     }
   }
   return problems;
 }
 
-/** Agent ids in a setup dir (id = filename without `.md`, per the loader). */
-async function agentIds(setupDir: string): Promise<Set<string>> {
+/** One agent file of a setup dir, as far as the `extends` check needs it. */
+interface AgentFile {
+  /** Absolute path. */
+  file: string;
+  /** The file's `extends` value, when it has the key. */
+  extends: string | undefined;
+  /** The line of the `extends` key (1-based), or 1. */
+  line: number;
+}
+
+/** The agent files in a setup dir by id (id = filename without `.md`, per the loader). */
+async function agentFiles(setupDir: string): Promise<Map<string, AgentFile>> {
+  const agents = new Map<string, AgentFile>();
+  let names: string[];
   try {
-    const entries = await readdir(path.join(setupDir, "agents"));
-    return new Set(entries.filter((name) => name.endsWith(".md")).map((name) => name.slice(0, -3)));
+    names = await readdir(path.join(setupDir, "agents"));
   } catch {
-    return new Set();
+    return agents;
   }
+  for (const name of names.filter((entry) => entry.endsWith(".md")).sort()) {
+    const file = path.join(setupDir, "agents", name);
+    let text = "";
+    try {
+      text = await readFile(file, "utf8");
+    } catch {
+      // An entry that cannot be read still counts as an id, as it did before `extends`.
+    }
+    const at = text.search(/^[ \t]*extends:/m);
+    agents.set(name.slice(0, -3), {
+      file,
+      // The loader's own parser, so both read the same value.
+      extends: parseFrontmatter(text).data.extends,
+      line: at < 0 ? 1 : text.slice(0, at).split("\n").length,
+    });
+  }
+  return agents;
+}
+
+/** Why agent file `id` does not load because of its `extends`, or null when it loads. */
+function agentExtendsProblem(id: string, agents: ReadonlyMap<string, AgentFile>): string | null {
+  const target = agents.get(id)?.extends;
+  if (target === undefined) {
+    return null;
+  }
+  const issue = agentExtendsIssue(id, agents);
+  if (!issue) {
+    return null;
+  }
+  return issue === "base-extends"
+    ? `\`extends\` names ${JSON.stringify(target)}, which has \`extends\` itself, so this agent does not load`
+    : `\`extends\` names ${JSON.stringify(target)}, which is no other file in this agents/ directory, so this agent does not load`;
+}
+
+// @ref LLP 0012#structural-refs-need-no-annotation [implements] — an `extends` value is a ref to another agent file
+/** One problem per agent file that the loader leaves out because of its `extends`. */
+function checkAgentExtends(
+  index: RepoIndex,
+  setupDir: string,
+  agents: ReadonlyMap<string, AgentFile>,
+): RefProblem[] {
+  const problems: RefProblem[] = [];
+  for (const [id, agent] of agents) {
+    const problem = agentExtendsProblem(id, agents);
+    if (problem) {
+      problems.push({
+        file: fileLabel(index.root, setupDir, agent.file),
+        line: agent.line,
+        kind: "structural",
+        problem,
+      });
+    }
+  }
+  return problems;
 }
 
 export interface CheckConfigRefsOptions {
@@ -947,13 +1022,16 @@ export async function checkConfigRefs(options: CheckConfigRefsOptions): Promise<
       }
     }
 
+    const agents = await agentFiles(dir);
+    problems.push(...checkAgentExtends(index, dir, agents));
+
     const routing = path.join(dir, ROUTING_FILENAME);
     if ((await pathKind(routing)) === "file") {
       // The roster comes from the dir that OWNS the manifest, never from `root`:
       // under `ecr ci` the setup is a trusted base-ref checkout while `root` is the PR
       // head tree, so reading `root/.expo-code-review/agents` would judge enforceAgents
       // against a different (or absent) roster than the one actually loaded.
-      problems.push(...(await checkRoutingManifest(routing, index, await agentIds(dir))));
+      problems.push(...(await checkRoutingManifest(routing, index, agents)));
     }
   }
 

@@ -11,6 +11,8 @@ import {
   stripTrailingCommas,
 } from "../config/load.js";
 import { fallbackEffort } from "../config/schema.js";
+import { buildAgentEfforts, buildEngineMap } from "../core/claude-code.js";
+import { CROSS_CUTTING_AGENT, VERIFIER_AGENT } from "../core/opencode.js";
 
 test("parseFrontmatter: parses scalar keys + returns body without frontmatter", () => {
   const { data, body } = parseFrontmatter("---\nmodel: x\nalwaysRun: true\n---\n# Body\ntext");
@@ -208,6 +210,8 @@ test("loadReviewConfig: frontmatter below the first line is a warning, and loads
           entry.startsWith(path.join(CONFIG_DIRNAME, file)),
         );
         expect(warning, `${JSON.stringify(lead)} ${file}`).toContain(fix);
+        // A file with no `extends` keeps the warning text it had before the key existed.
+        expect(warning, `${JSON.stringify(lead)} ${file}`).not.toContain("`extends`");
       }
     } finally {
       await rm(root, { recursive: true, force: true });
@@ -459,6 +463,487 @@ test("loadReviewConfig: an auth tokenEnv with shell syntax fails at load", async
     expect((await loadReviewConfig(root)).auth).toEqual([
       { provider: "xai", mode: "oauth", tokenEnv: "my_Token_2", upstream: undefined },
     ]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+async function configDirWithAgents(agents: Record<string, string>, config = "{}"): Promise<string> {
+  const root = await mkdtemp(path.join(tmpdir(), "ecr-agent-extends-"));
+  const dir = path.join(root, CONFIG_DIRNAME);
+  await mkdir(path.join(dir, "agents"), { recursive: true });
+  await writeFile(path.join(dir, "config.jsonc"), config, "utf8");
+  await writeFile(path.join(dir, "coordinator.md"), "Coordinator prompt.", "utf8");
+  for (const [id, md] of Object.entries(agents)) {
+    await writeFile(path.join(dir, "agents", `${id}.md`), md, "utf8");
+  }
+  return root;
+}
+
+const EXTENDS_BASE = [
+  "---",
+  "description: Logic bugs.",
+  "alwaysRun: true",
+  "model: openai/gpt-5.5",
+  "temperature: 0.3",
+  "effort: xhigh",
+  'paths: ["src/**"]',
+  "mention: [octocat]",
+  "---",
+  "BASE PROMPT",
+].join("\n");
+
+test("loadReviewConfig: `extends` loads the base prompt and settings with the file's own model and effort", async () => {
+  const root = await configDirWithAgents({
+    correctness: EXTENDS_BASE,
+    "correctness-grok": "---\nextends: correctness\nmodel: xai/grok-5\neffort: medium\n---\n",
+  });
+  try {
+    const config = await loadReviewConfig(root);
+    // `correctness-grok.md` sorts before `correctness.md`, but a file with `extends` goes
+    // last: the fixed passes run on the first agent's model.
+    expect(config.agents.map((agent) => agent.id)).toEqual(["correctness", "correctness-grok"]);
+    const [base, copy] = config.agents;
+    // The base file loads as it does with no file that extends it.
+    expect(base).toEqual({
+      id: "correctness",
+      description: "Logic bugs.",
+      alwaysRun: true,
+      model: "openai/gpt-5.5",
+      temperature: 0.3,
+      tools: base!.tools,
+      promptText: "BASE PROMPT",
+      paths: ["src/**"],
+      mention: ["octocat"],
+      effort: "xhigh",
+    });
+    expect(copy).toEqual({
+      ...base!,
+      id: "correctness-grok",
+      model: "xai/grok-5",
+      temperature: 0.1,
+      effort: "medium",
+    });
+    expect("setupWarnings" in config).toBe(false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("loadReviewConfig: a file that sets `model` takes no `effort` or `temperature` from its base", async () => {
+  const root = await configDirWithAgents({
+    correctness: EXTENDS_BASE,
+    grok: "---\nextends: correctness\nmodel: xai/grok-5\n---\n",
+  });
+  try {
+    const config = await loadReviewConfig(root);
+    const grok = config.agents.find((agent) => agent.id === "grok")!;
+    expect(grok.model).toBe("xai/grok-5");
+    // A level set for one model must not move to a different model.
+    expect("effort" in grok).toBe(false);
+    expect(grok.temperature).toBe(0.1);
+    expect(grok.promptText).toBe("BASE PROMPT");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("loadReviewConfig: a file that sets no `model` runs on the base model, at the base level unless it sets one", async () => {
+  const root = await configDirWithAgents({
+    correctness: EXTENDS_BASE,
+    low: "---\nextends: correctness\neffort: low\n---\n",
+    same: "---\nextends: correctness\n---\n",
+    warm: "---\nextends: correctness\ntemperature: 0.7\n---\n",
+  });
+  try {
+    const config = await loadReviewConfig(root);
+    const byId = new Map(config.agents.map((agent) => [agent.id, agent]));
+    expect(byId.get("low")).toMatchObject({
+      model: "openai/gpt-5.5",
+      effort: "low",
+      temperature: 0.3,
+    });
+    expect(byId.get("same")).toMatchObject({
+      model: "openai/gpt-5.5",
+      effort: "xhigh",
+      temperature: 0.3,
+    });
+    expect(byId.get("warm")).toMatchObject({
+      model: "openai/gpt-5.5",
+      effort: "xhigh",
+      temperature: 0.7,
+    });
+    expect("setupWarnings" in config).toBe(false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("loadReviewConfig: a key that a file with `extends` sets wins over its base", async () => {
+  const root = await configDirWithAgents({
+    correctness: EXTENDS_BASE,
+    ios: [
+      "---",
+      "extends: correctness",
+      "description: Logic bugs in the iOS code.",
+      "alwaysRun: false",
+      'paths: ["packages/ios/**"]',
+      "mention: [expo/ios]",
+      "---",
+      "",
+    ].join("\n"),
+  });
+  try {
+    const config = await loadReviewConfig(root);
+    const ios = config.agents.find((agent) => agent.id === "ios")!;
+    expect(ios).toMatchObject({
+      description: "Logic bugs in the iOS code.",
+      alwaysRun: false,
+      paths: ["packages/ios/**"],
+      mention: ["expo/ios"],
+      promptText: "BASE PROMPT",
+    });
+    expect("setupWarnings" in config).toBe(false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("loadReviewConfig: an invalid key in a file with `extends` does not fall back to the base value", async () => {
+  const root = await configDirWithAgents({
+    correctness: EXTENDS_BASE,
+    copy: "---\nextends: correctness\npaths: packages/ios/**\neffort: extreme\n---\n",
+  });
+  try {
+    const config = await loadReviewConfig(root);
+    const copy = config.agents.find((agent) => agent.id === "copy")!;
+    // Each warning says what the agent does without the value, so the base value must not apply.
+    expect("paths" in copy).toBe(false);
+    expect("effort" in copy).toBe(false);
+    expect(config.setupWarnings).toHaveLength(2);
+    const [pathsWarning, effortWarning] = config.setupWarnings!;
+    expect(pathsWarning).toContain("`paths` is not a list of globs");
+    expect(pathsWarning).toContain("reviews every change");
+    expect(effortWarning).toContain("`effort` is not an effort level");
+    expect(effortWarning).toContain("runs at the default effort");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("loadReviewConfig: a file with `extends` and no `model` of its own or of its base gets the default model", async () => {
+  const root = await configDirWithAgents(
+    { plain: "PLAIN PROMPT", copy: "---\nextends: plain\neffort: high\n---\n" },
+    '{ "model": "anthropic/claude-opus-5-5" }',
+  );
+  try {
+    const config = await loadReviewConfig(root);
+    const copy = config.agents.find((agent) => agent.id === "copy")!;
+    expect(copy.model).toBe("anthropic/claude-opus-5-5");
+    expect(copy.effort).toBe("high");
+    expect(copy.promptText).toBe("PLAIN PROMPT");
+    // The base declares no `paths`, `mention` or `effort`, so the copy adds none of its own.
+    expect("paths" in copy).toBe(false);
+    expect("mention" in copy).toBe(false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("loadReviewConfig: `preCheckAgents` can name a file with `extends`", async () => {
+  const root = await configDirWithAgents(
+    { correctness: EXTENDS_BASE, fast: "---\nextends: correctness\nmodel: xai/grok-5\n---\n" },
+    '{ "preCheckAgents": ["fast"] }',
+  );
+  try {
+    const config = await loadReviewConfig(root);
+    expect(config.preCheckAgents).toEqual(["fast"]);
+    expect("setupWarnings" in config).toBe(false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("loadReviewConfig: an `extends` that names no usable base is a warning, and that agent does not run", async () => {
+  // The third item is a value that the warning must not repeat, when the case has one.
+  const cases: Array<[string, string, string | null]> = [
+    ["extends: missing-agent", "does not name another file in agents/", "missing-agent"],
+    ["extends: copy", "does not name another file in agents/", null],
+    ["extends:", "does not name another file in agents/", null],
+    ["extends: correctness # the base", "does not name another file in agents/", "the base"],
+    ["extends: middle", "names a file that has `extends` itself", "middle"],
+  ];
+  for (const [line, problem, rawValue] of cases) {
+    const root = await configDirWithAgents({
+      correctness: EXTENDS_BASE,
+      middle: "---\nextends: correctness\n---\n",
+      copy: `---\n${line}\n---\n`,
+    });
+    try {
+      const config = await loadReviewConfig(root);
+      // The other agents still load: one typo must not stop every review.
+      expect(
+        config.agents.map((agent) => agent.id),
+        line,
+      ).toEqual(["correctness", "middle"]);
+      expect(config.setupWarnings, line).toHaveLength(1);
+      const [warning] = config.setupWarnings!;
+      expect(warning, line).toContain(path.join(CONFIG_DIRNAME, "agents", "copy.md"));
+      expect(warning, line).toContain(problem);
+      expect(warning, line).toContain("does not run");
+      expect(warning, line).toContain("Fix:");
+      // The raw value is never repeated into the review comment.
+      if (rawValue !== null) {
+        expect(warning, line).not.toContain(rawValue);
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  }
+});
+
+test("loadReviewConfig: body text in a file with `extends` is a warning, and the base prompt is used", async () => {
+  const root = await configDirWithAgents({
+    correctness: EXTENDS_BASE,
+    copy: "---\nextends: correctness\n---\nOWN PROMPT",
+  });
+  try {
+    const config = await loadReviewConfig(root);
+    const copy = config.agents.find((agent) => agent.id === "copy")!;
+    expect(copy.promptText).toBe("BASE PROMPT");
+    expect(config.setupWarnings).toHaveLength(1);
+    const [warning] = config.setupWarnings!;
+    expect(warning).toContain(path.join(CONFIG_DIRNAME, "agents", "copy.md"));
+    expect(warning).toContain("the text below its frontmatter is ignored");
+    expect(warning).toContain("Fix: delete that text, or remove `extends`.");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("loadReviewConfig: `extends` in coordinator.md or shared.md is a warning, not silently ignored", async () => {
+  const root = await configDirWithAgent("IOS", "---\nextends: ios\n---\nCoordinator prompt.");
+  try {
+    await writeFile(
+      path.join(root, CONFIG_DIRNAME, "shared.md"),
+      "---\nextends: ios\n---\nShared prompt.",
+      "utf8",
+    );
+    const config = await loadReviewConfig(root);
+    expect(config.coordinator.promptText).toBe("Coordinator prompt.");
+    expect(config.sharedPromptText).toBe("Shared prompt.");
+    expect(config.setupWarnings).toHaveLength(2);
+    for (const file of ["shared.md", "coordinator.md"]) {
+      const warning = config.setupWarnings!.find((w) =>
+        w.includes(path.join(CONFIG_DIRNAME, file)),
+      );
+      expect(warning, file).toContain("is read only in agents/*.md reviewer files");
+      expect(warning, file).toContain("Fix: remove `extends` from this file.");
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+// Not a warning: with no prompt in any file, no agent can run, like an empty agents/.
+test("loadReviewConfig: a setup in which every agent file has `extends` fails at load", async () => {
+  const root = await configDirWithAgents({
+    first: "---\nextends: second\n---\n",
+    second: "---\nextends: first\n---\n",
+  });
+  try {
+    await expect(loadReviewConfig(root)).rejects.toThrow(/Every agent file in .* has `extends`/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("loadReviewConfig: REVIEWER_MODEL replaces the model of a base and of each file that extends it", async () => {
+  const root = await configDirWithAgents({
+    correctness: EXTENDS_BASE,
+    grok: "---\nextends: correctness\nmodel: xai/grok-5\neffort: medium\n---\n",
+  });
+  const previous = process.env.REVIEWER_MODEL;
+  process.env.REVIEWER_MODEL = "openai/gpt-5.5-mini";
+  try {
+    const config = await loadReviewConfig(root);
+    expect(config.agents.map((agent) => agent.model)).toEqual([
+      "openai/gpt-5.5-mini",
+      "openai/gpt-5.5-mini",
+    ]);
+    // Each agent keeps its own level, as an agent with no `extends` does.
+    expect(config.agents.map((agent) => agent.effort)).toEqual(["xhigh", "medium"]);
+  } finally {
+    if (previous === undefined) {
+      delete process.env.REVIEWER_MODEL;
+    } else {
+      process.env.REVIEWER_MODEL = previous;
+    }
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("loadReviewConfig: an invalid `temperature` in a file with `extends` counts as not set", async () => {
+  const root = await configDirWithAgents({
+    correctness: EXTENDS_BASE,
+    hot: "---\nextends: correctness\ntemperature: hot\n---\n",
+    grok: "---\nextends: correctness\nmodel: xai/grok-5\ntemperature: hot\n---\n",
+  });
+  try {
+    const config = await loadReviewConfig(root);
+    const byId = new Map(config.agents.map((agent) => [agent.id, agent]));
+    // No warning names an invalid `temperature`, so the base value must stay.
+    expect(byId.get("hot")!.temperature).toBe(0.3);
+    // A file with its own `model` takes no `temperature` from the base.
+    expect(byId.get("grok")!.temperature).toBe(0.1);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("loadReviewConfig: the fixed passes keep the first agent's model when a file with `extends` is added", async () => {
+  const root = await configDirWithAgents({
+    correctness: EXTENDS_BASE,
+    "correctness-grok": "---\nextends: correctness\nmodel: xai/grok-5\neffort: medium\n---\n",
+    "correctness-low": "---\nextends: correctness\neffort: low\n---\n",
+  });
+  try {
+    const config = await loadReviewConfig(root);
+    const { modelOf } = buildEngineMap(config);
+    expect(modelOf[VERIFIER_AGENT]).toBe("openai/gpt-5.5");
+    expect(modelOf[CROSS_CUTTING_AGENT]).toBe("openai/gpt-5.5");
+    expect(modelOf["correctness-grok"]).toBe("xai/grok-5");
+    expect(modelOf["correctness-low"]).toBe("openai/gpt-5.5");
+    expect([...buildAgentEfforts(config)]).toEqual([
+      ["correctness", "xhigh"],
+      ["correctness-grok", "medium"],
+      ["correctness-low", "low"],
+    ]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("loadReviewConfig: a file with `extends` that does not run reports only the `extends` problem", async () => {
+  const root = await configDirWithAgents({
+    correctness: EXTENDS_BASE,
+    copy: "---\nextends: missing\npaths: packages/ios/**\neffort: extreme\n---\n",
+  });
+  try {
+    const config = await loadReviewConfig(root);
+    expect(config.agents.map((agent) => agent.id)).toEqual(["correctness"]);
+    // "reviews every change" and "runs at the default effort" are false for an agent that does not run.
+    expect(config.setupWarnings).toHaveLength(1);
+    expect(config.setupWarnings![0]).toContain("does not name another file in agents/");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("loadReviewConfig: an unusable `extends` in a file with its own prompt does not say the file has no prompt", async () => {
+  const root = await configDirWithAgents({
+    correctness: EXTENDS_BASE,
+    copy: "---\nextends: missing\n---\nOWN PROMPT",
+  });
+  try {
+    const config = await loadReviewConfig(root);
+    expect(config.agents.map((agent) => agent.id)).toEqual(["correctness"]);
+    expect(config.setupWarnings).toHaveLength(1);
+    expect(config.setupWarnings![0]).toContain("so this agent does not run");
+    expect(config.setupWarnings![0]).not.toContain("has no prompt");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("loadReviewConfig: an empty `extends` names no file, even one called `.md`", async () => {
+  const root = await configDirWithAgents({
+    "": "DOT FILE PROMPT",
+    correctness: EXTENDS_BASE,
+    copy: "---\nextends:\n---\n",
+  });
+  try {
+    const config = await loadReviewConfig(root);
+    expect(config.agents.map((agent) => agent.id)).toEqual(["", "correctness"]);
+    expect(config.setupWarnings).toHaveLength(1);
+    expect(config.setupWarnings![0]).toContain(path.join("agents", "copy.md"));
+    expect(config.setupWarnings![0]).toContain("does not name another file in agents/");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("loadReviewConfig: `preCheckAgents` that names a file with an unusable `extends` says why it is ignored", async () => {
+  const root = await configDirWithAgents(
+    { correctness: EXTENDS_BASE, fast: "---\nextends: corectness\nmodel: xai/grok-5\n---\n" },
+    '{ "preCheckAgents": ["fast", "ghost"] }',
+  );
+  try {
+    const config = await loadReviewConfig(root);
+    expect("preCheckAgents" in config).toBe(false);
+    expect(config.setupWarnings).toHaveLength(3);
+    const [, fast, ghost] = config.setupWarnings!;
+    // The file exists, so "has no fast.md" would send the author to the wrong fix.
+    expect(fast).toContain(
+      `${path.join("agents", "fast.md")} does not run because of its \`extends\``,
+    );
+    expect(fast).not.toContain("has no fast.md");
+    expect(ghost).toContain("has no ghost.md");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("loadReviewConfig: frontmatter with no closing line is a warning, and loads as before", async () => {
+  const root = await configDirWithAgents({
+    correctness: EXTENDS_BASE,
+    // A file with `extends` is all frontmatter, so the closing line is easy to forget.
+    "correctness-grok": "---\nextends: correctness\nmodel: xai/grok-5\n",
+    ios: "---\ndescription: iOS\nalwaysRun: true\nIOS PROMPT",
+  });
+  try {
+    const config = await loadReviewConfig(root);
+    // Unchanged behavior: each file loads as an agent with its whole text as the prompt.
+    expect(config.agents.map((agent) => agent.id)).toEqual([
+      "correctness-grok",
+      "correctness",
+      "ios",
+    ]);
+    expect(config.agents[0]!.promptText).toBe("---\nextends: correctness\nmodel: xai/grok-5\n");
+    expect(config.agents[2]!.alwaysRun).toBe(false);
+    expect(config.setupWarnings).toHaveLength(2);
+    const [grok, ios] = config.setupWarnings!;
+    expect(grok).toContain(path.join(CONFIG_DIRNAME, "agents", "correctness-grok.md"));
+    expect(grok).toContain("has no closing `---` line");
+    expect(grok).toContain("That includes `extends`");
+    expect(grok).toContain("Fix: add a `---` line below the last key.");
+    expect(ios).toContain("has no closing `---` line");
+    expect(ios).not.toContain("That includes `extends`");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("loadReviewConfig: a prompt that opens with a Markdown rule is not a frontmatter warning", async () => {
+  const root = await configDirWithAgent("---\n\n# iOS\n\nReview the Swift code.");
+  try {
+    expect((await loadReviewConfig(root)).setupWarnings).toBeUndefined();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("loadReviewConfig: frontmatter below the first line names `extends` when the file has it", async () => {
+  const root = await configDirWithAgents({
+    correctness: EXTENDS_BASE,
+    "correctness-grok": "\n---\nextends: correctness\nmodel: xai/grok-5\n---\n",
+  });
+  try {
+    const config = await loadReviewConfig(root);
+    expect(config.agents.map((agent) => agent.id)).toEqual(["correctness-grok", "correctness"]);
+    expect(config.setupWarnings).toHaveLength(1);
+    expect(config.setupWarnings![0]).toContain("does not start on the first line");
+    expect(config.setupWarnings![0]).toContain("That includes `extends`");
   } finally {
     await rm(root, { recursive: true, force: true });
   }
