@@ -622,6 +622,43 @@ mention:
   not a login or team is left out, and the agent still mentions the others. Either
   way the review names the agent file and the fix under **Review setup**.
 
+`extends` runs one agent's prompt on a second model. A file with `extends` holds
+only frontmatter. It takes its prompt and its other settings from the agent file it
+names:
+
+```markdown
+---
+extends: correctness
+model: xai/grok-5
+effort: medium
+---
+```
+
+- The file is a normal agent with its own id, its file name. It runs its own passes,
+  and the coordinator merges its findings with the other agents' findings.
+- It takes the prompt, `description`, `alwaysRun`, `paths` and `mention` from the base
+  file. A key the file sets itself wins.
+- A model and its level stay together. A file that sets `model` uses its own `effort`
+  and `temperature`, and takes neither from the base. A file that sets no `model` runs
+  on the base's model, and takes `effort` and `temperature` from the base unless it
+  sets them. So the same model at a second level needs only `extends` and `effort`.
+- `extends` takes the id of a file in the same `agents/` directory (the file name
+  without `.md`). That file must not have `extends` itself. Leave the body empty: text
+  below the frontmatter is ignored.
+- Config that names agents (`--agents`, `preCheckAgents`, `mcpServers.*.agents`,
+  `defaults.enforceAgents`) names each file by its own id. Naming the base does not
+  include the files that extend it.
+- An `extends` that names no such file is listed under **Review setup**, and that
+  agent does not run. It is not a load error, for the same reason as `paths`.
+- Files with `extends` come after the other agents, whatever their names. The
+  cross-file and verifier passes use the first agent's model, so adding a file with
+  `extends` never changes it.
+- Each file with `extends` adds one pass per chunk, which costs money and time. It
+  also adds a provider that can fail, and a failed pass keeps a review from a clean
+  approve.
+- Do not combine it with `REVIEWER_MODEL`. That variable replaces every agent's model,
+  so the base and the files that extend it all run on the same one.
+
 For a real-world example, see eas-cli's
 [`.expo-agents/code-review/`](https://github.com/expo/eas-cli/tree/main/.expo-code-review)
 — correctness/security/consistency agents, a stronger model for security, and

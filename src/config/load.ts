@@ -268,6 +268,12 @@ async function loadConfigDir(
           "`effort` from this file.",
       );
     }
+    if (md?.data.extends !== undefined) {
+      setupWarnings.push(
+        `${path.join(label, file)}: \`extends\` is read only in agents/*.md reviewer files, so ` +
+          "it has no effect here. Fix: remove `extends` from this file.",
+      );
+    }
   }
 
   // Every markdown file in agents/ is a reviewer agent (id = filename).
@@ -280,7 +286,7 @@ async function loadConfigDir(
     throw new Error(`No agent markdown files in ${CONFIG_DIRNAME}/agents/.`);
   }
 
-  const agents: LoadedAgent[] = [];
+  const agentEntries: AgentFileEntry[] = [];
   for (const file of agentFiles) {
     const md = await readPrompt(path.join("agents", file));
     const id = file.replace(/\.md$/, "");
@@ -302,21 +308,50 @@ async function loadConfigDir(
     if (effortWarning) {
       setupWarnings.push(effortWarning);
     }
-    agents.push({
+    agentEntries.push({
       id,
-      description: md.data.description ?? "",
-      alwaysRun: /^(true|yes|1)$/i.test(md.data.alwaysRun ?? ""),
-      model: resolveModel(md.data.model),
-      temperature: resolveTemp(md.data.temperature, 0.1),
-      tools: DEFAULT_AGENT_TOOLS,
-      promptText: md.body,
-      // Only when declared: an agent without `paths` keeps the exact shape (and
-      // review-cache key) it had before the key existed.
-      ...(paths ? { paths } : {}),
-      ...(mention ? { mention } : {}),
-      ...(effort ? { effort } : {}),
+      file: path.join(label, "agents", file),
+      md,
+      agent: {
+        id,
+        description: md.data.description ?? "",
+        alwaysRun: /^(true|yes|1)$/i.test(md.data.alwaysRun ?? ""),
+        model: resolveModel(md.data.model),
+        temperature: resolveTemp(md.data.temperature, 0.1),
+        tools: DEFAULT_AGENT_TOOLS,
+        promptText: md.body,
+        // Only when declared: an agent without `paths` keeps the exact shape (and
+        // review-cache key) it had before the key existed.
+        ...(paths ? { paths } : {}),
+        ...(mention ? { mention } : {}),
+        ...(effort ? { effort } : {}),
+      },
     });
   }
+
+  // A Map, so a base id such as `constructor` cannot read an inherited property.
+  const agentEntryById = new Map(agentEntries.map((entry) => [entry.id, entry]));
+  const agents: LoadedAgent[] = [];
+  const extendedAgents: LoadedAgent[] = [];
+  for (const entry of agentEntries) {
+    if (entry.md.data.extends === undefined) {
+      agents.push(entry.agent);
+      continue;
+    }
+    const extended = extendAgent(entry, agentEntryById);
+    setupWarnings.push(...extended.warnings);
+    if (extended.agent) {
+      extendedAgents.push(extended.agent);
+    }
+  }
+  if (agents.length === 0) {
+    throw new Error(
+      `Every agent file in ${CONFIG_DIRNAME}/agents/ has \`extends\`, so none holds a prompt. ` +
+        "Remove `extends` from the file that holds the prompt.",
+    );
+  }
+  // @ref LLP 0006#agent-extends [constrained-by] — files with `extends` go last: `correctness-grok.md` sorts before `correctness.md`, and the fixed passes run on the first agent's model
+  agents.push(...extendedAgents);
 
   const config: LoadedConfig = {
     configDir: dir,
@@ -693,6 +728,77 @@ function parseAgentEffort(
       `${file}: \`effort\` is not an effort level, so the agent runs at the default ` +
       `effort. Fix: write one of ${AGENT_EFFORT_LEVELS.join(", ")} with nothing after it ` +
       "(a `# comment` goes on its own line), or remove `effort`.",
+  };
+}
+
+/** One agent file as read, and the agent it loads as when it has no `extends`. */
+interface AgentFileEntry {
+  id: string;
+  /** The file as a setup warning names it. */
+  file: string;
+  md: ReturnType<typeof parseFrontmatter>;
+  agent: LoadedAgent;
+}
+
+/**
+ * The agent for a file with `extends`: the base file's prompt and settings, with the
+ * keys this file sets on top.
+ * An `extends` that names no usable base gives no agent, and a setup warning with the fix.
+ */
+// @ref LLP 0006#agent-extends [implements] — a model and its level stay together: a file that sets `model` takes no `effort` or `temperature` from its base
+function extendAgent(
+  entry: AgentFileEntry,
+  entries: ReadonlyMap<string, AgentFileEntry>,
+): { agent?: LoadedAgent; warnings: string[] } {
+  const { id, file, md, agent: own } = entry;
+  const base = entries.get(md.data.extends ?? "");
+  if (!base || base === entry) {
+    return {
+      warnings: [
+        // The value is not repeated, for the same reason as in parseAgentEffort.
+        `${file}: \`extends\` does not name another file in agents/, so this agent has no ` +
+          "prompt and does not run. Fix: write the id of an agent file in the same directory " +
+          "(its file name without `.md`) with nothing after it (a `# comment` goes on its own " +
+          "line), or remove `extends` and write the prompt in this file.",
+      ],
+    };
+  }
+  if (base.md.data.extends !== undefined) {
+    return {
+      warnings: [
+        `${file}: \`extends\` names a file that has \`extends\` itself, and only one level is ` +
+          "read, so this agent does not run. Fix: name the file that holds the prompt.",
+      ],
+    };
+  }
+  const warnings =
+    md.body.trim() === ""
+      ? []
+      : [
+          `${file}: a file with \`extends\` takes its prompt from the file it names, so the ` +
+            "text below its frontmatter is ignored. Fix: delete that text, or remove `extends`.",
+        ];
+  // Presence decides, not validity: an invalid own value already has a warning that says
+  // what the agent does without it.
+  const sets = (key: string): boolean => md.data[key] !== undefined;
+  const ownsModel = sets("model");
+  const paths = sets("paths") ? own.paths : base.agent.paths;
+  const mention = sets("mention") ? own.mention : base.agent.mention;
+  const effort = ownsModel || sets("effort") ? own.effort : base.agent.effort;
+  return {
+    agent: {
+      id,
+      description: sets("description") ? own.description : base.agent.description,
+      alwaysRun: sets("alwaysRun") ? own.alwaysRun : base.agent.alwaysRun,
+      model: ownsModel ? own.model : base.agent.model,
+      temperature: ownsModel || sets("temperature") ? own.temperature : base.agent.temperature,
+      tools: own.tools,
+      promptText: base.agent.promptText,
+      ...(paths ? { paths } : {}),
+      ...(mention ? { mention } : {}),
+      ...(effort ? { effort } : {}),
+    },
+    warnings,
   };
 }
 

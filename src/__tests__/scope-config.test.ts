@@ -114,6 +114,36 @@ test("loadScopeConfig: nested scope reads its own roster/prompts; auth forced fr
   expect(scoped.auth[0]?.tokenEnv).toBe("ROOT_TOKEN");
 });
 
+test("loadScopeConfig: `extends` in a nested scope resolves in that scope's agents/, not the root's", async () => {
+  const root = await makeRoot();
+  await writeConfigDir(path.join(root, "apps", "api", CONFIG_DIRNAME), {
+    config: "{}",
+    agents: {
+      style: agent("style", "model: openai/gpt-5.5\n"),
+      "style-grok": "---\nextends: style\nmodel: xai/grok-5\n---\n",
+      // `security` is a root agent, and this scope has no file with that id.
+      "security-grok": "---\nextends: security\nmodel: xai/grok-5\n---\n",
+    },
+  });
+  const manifest = manifestOf({
+    scopes: [
+      { name: "default", paths: ["**/*"], config: "." },
+      { name: "api", paths: ["apps/api/**"], config: "apps/api" },
+    ],
+  });
+  const rootConfig = await loadReviewConfig(root);
+  const scoped = await loadScopeConfig(root, manifest.scopes[1]!, manifest, rootConfig);
+  expect(scoped.agents.map((a) => a.id)).toEqual(["style", "style-grok"]);
+  expect(scoped.agents[1]).toMatchObject({
+    description: "style agent",
+    model: "xai/grok-5",
+    promptText: "STYLE PROMPT",
+  });
+  expect(scoped.setupWarnings).toHaveLength(1);
+  expect(scoped.setupWarnings![0]).toContain(path.join("agents", "security-grok.md"));
+  expect(scoped.setupWarnings![0]).toContain("does not name another file in agents/");
+});
+
 test("loadScopeConfig: a nested scope's `includeSuggestions` sets its own floor, with a deprecation", async () => {
   const root = await makeRoot();
   await writeConfigDir(path.join(root, "apps", "api", CONFIG_DIRNAME), {
