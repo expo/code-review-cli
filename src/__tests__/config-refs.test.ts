@@ -369,6 +369,70 @@ test("enforceAgents is judged against the manifest's own setup dir, not the code
   );
 });
 
+test("agent `extends`: a value that names no usable file fails, with the file and line", async () => {
+  const root = await makeRepo(
+    setup({
+      ".expo-code-review/agents/security-grok.md":
+        "---\nextends: security\nmodel: xai/grok-5\n---\n",
+      ".expo-code-review/agents/typo.md": "---\nmodel: xai/grok-5\nextends: securty\n---\n",
+      ".expo-code-review/agents/chain.md": "---\nextends: security-grok\n---\n",
+      ".expo-code-review/agents/self.md": "---\nextends: self\n---\n",
+      ".expo-code-review/agents/empty.md": "---\nextends:\n---\n",
+    }),
+  );
+  const report = await checkConfigRefs({ root });
+  const problems = report.problems.map((p) => `${p.file}:${p.line} ${p.kind} ${p.problem}`);
+  expect(problems).toHaveLength(4);
+  const agents = path.join(".expo-code-review", "agents");
+  expect(problems[0]).toContain(`${path.join(agents, "chain.md")}:2 structural`);
+  expect(problems[0]).toContain('names "security-grok", which has `extends` itself');
+  expect(problems[1]).toContain(`${path.join(agents, "empty.md")}:2 structural`);
+  expect(problems[2]).toContain(`${path.join(agents, "self.md")}:2 structural`);
+  expect(problems[3]).toContain(`${path.join(agents, "typo.md")}:3 structural`);
+  expect(problems[3]).toContain(
+    'names "securty", which is no other file in this agents/ directory',
+  );
+  for (const problem of problems) {
+    expect(problem).toContain("so this agent does not load");
+  }
+});
+
+test("agent `extends`: a scope's file is judged against that scope's agents/ directory", async () => {
+  const root = await makeRepo(
+    setup({
+      // `security` is a root agent, and the scope has no file with that id.
+      "packages/billing/.expo-code-review/config.jsonc": "{}\n",
+      "packages/billing/.expo-code-review/agents/billing.md": "# Billing\n",
+      "packages/billing/.expo-code-review/agents/security-grok.md": "---\nextends: security\n---\n",
+      "packages/billing/.expo-code-review/agents/billing-grok.md": "---\nextends: billing\n---\n",
+    }),
+  );
+  const report = await checkConfigRefs({ root });
+  expect(report.problems.map((p) => p.file)).toEqual([
+    path.join("packages", "billing", ".expo-code-review", "agents", "security-grok.md"),
+  ]);
+});
+
+test("routing: an enforced agent whose `extends` names no usable file fails", async () => {
+  const root = await makeRepo(
+    setup({
+      "src/a.ts": "export const a = 1;\n",
+      ".expo-code-review/agents/security-grok.md": "---\nextends: security\n---\n",
+      ".expo-code-review/agents/security-fast.md": "---\nextends: securty\n---\n",
+      ".expo-code-review/routing.jsonc": JSON.stringify({
+        defaults: { enforceAgents: ["security-grok", "security-fast"] },
+        scopes: [{ name: "default", paths: ["**/*"], config: "." }],
+      }),
+    }),
+  );
+  const report = await checkConfigRefs({ root });
+  // The file exists, but the loader leaves it out, and `ecr ci` then skips the routed run.
+  const enforced = report.problems.filter((p) => p.problem.includes("enforceAgents"));
+  expect(enforced.map((p) => p.problem)).toEqual([
+    'enforceAgents names "security-fast", but agents/security-fast.md does not load because of its `extends`',
+  ]);
+});
+
 test("scope setup dirs are swept too, and dot dirs (other worktrees) are not", async () => {
   const root = await makeRepo(
     setup({

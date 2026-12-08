@@ -19,8 +19,8 @@ that each code citation still resolves against this checkout:
   • Unannotated citations: a backticked token that looks like a repo path must be a
     ref, so nothing cites code without being checked. Use \`@ref-ignore <token>\`
     for a token that is not a path.
-  • Structural refs the config already declares: enforceAgents ids, scope config
-    directories, and scope path globs.
+  • Structural refs the config already declares: enforceAgents ids, agent \`extends\`
+    values, scope config directories, and scope path globs.
 Exit 0 = every ref holds. Exit 1 = at least one is broken.
 
 Options:

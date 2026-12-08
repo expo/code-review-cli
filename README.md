@@ -254,8 +254,8 @@ exists in the repo **must** be a ref, because stale citations are exactly the on
 nobody annotated. A trailing-slash name like `ios/` that exists only inside packages
 reads as "each package's `ios/`" and is left alone. Mark the rare false positive once with
 `<!-- @ref-ignore knex.raw() -->`. Refs are always repo-root-relative, including in
-a scope's own setup dir, and config declarations (`enforceAgents` ids, scope
-directories and globs) are checked too.
+a scope's own setup dir, and config declarations (`enforceAgents` ids, agent `extends`
+values, scope directories and globs) are checked too.
 
 Two run points:
 
@@ -644,18 +644,25 @@ effort: medium
   sets them. So the same model at a second level needs only `extends` and `effort`.
 - `extends` takes the id of a file in the same `agents/` directory (the file name
   without `.md`). That file must not have `extends` itself. Leave the body empty: text
-  below the frontmatter is ignored.
+  below the frontmatter is ignored. In a scope, it names the scope's own file, also
+  when the root enforces an agent with the same id.
+- Close the frontmatter. With no closing `---` line no key is read, and the file runs
+  as an agent with its own text as the prompt. The review lists it under **Review
+  setup**.
 - Config that names agents (`--agents`, `preCheckAgents`, `mcpServers.*.agents`,
   `defaults.enforceAgents`) names each file by its own id. Naming the base does not
   include the files that extend it.
 - An `extends` that names no such file is listed under **Review setup**, and that
   agent does not run. It is not a load error, for the same reason as `paths`.
+  `ecr ref-check` fails on it. Keep it out of a file that `defaults.enforceAgents`
+  names: an enforced agent that does not run stops every routed review.
 - Files with `extends` come after the other agents, whatever their names. The
   cross-file and verifier passes use the first agent's model, so adding a file with
   `extends` never changes it.
 - Each file with `extends` adds one pass per chunk, which costs money and time. It
   also adds a provider that can fail, and a failed pass keeps a review from a clean
-  approve.
+  approve. A missing credential or a wrong model id for that provider stops the review
+  before any pass runs.
 - Do not combine it with `REVIEWER_MODEL`. That variable replaces every agent's model,
   so the base and the files that extend it all run on the same one.
 

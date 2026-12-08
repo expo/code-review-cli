@@ -144,6 +144,80 @@ test("loadScopeConfig: `extends` in a nested scope resolves in that scope's agen
   expect(scoped.setupWarnings![0]).toContain("does not name another file in agents/");
 });
 
+test("loadScopeConfig: `enforceAgents` can name a root file with `extends`", async () => {
+  const root = await makeRoot();
+  await writeFile(
+    path.join(root, CONFIG_DIRNAME, "agents", "security-grok.md"),
+    "---\nextends: security\nmodel: xai/grok-5\n---\n",
+    "utf8",
+  );
+  await writeConfigDir(path.join(root, "apps", "api", CONFIG_DIRNAME), {
+    config: "{}",
+    agents: { style: agent("style") },
+  });
+  const manifest = manifestOf({
+    defaults: { enforceAgents: ["security-grok"] },
+    scopes: [
+      { name: "default", paths: ["**/*"], config: "." },
+      { name: "api", paths: ["apps/api/**"], config: "apps/api" },
+    ],
+  });
+  const rootConfig = await loadReviewConfig(root);
+  const scoped = await loadScopeConfig(root, manifest.scopes[1]!, manifest, rootConfig);
+  expect(scoped.agents.map((a) => a.id)).toEqual(["style", "security-grok"]);
+  expect(scoped.agents[1]).toMatchObject({
+    alwaysRun: true,
+    model: "xai/grok-5",
+    promptText: "SECURITY PROMPT",
+  });
+});
+
+// The loader leaves the file out, so the id is unknown, as for a file that does not exist.
+// `ecr ref-check` and `ecr doctor` report it before this stops a review.
+test("loadScopeConfig: an enforced root file with an unusable `extends` fails like an unknown id", async () => {
+  const root = await makeRoot();
+  await writeFile(
+    path.join(root, CONFIG_DIRNAME, "agents", "security-grok.md"),
+    "---\nextends: securty\nmodel: xai/grok-5\n---\n",
+    "utf8",
+  );
+  const manifest = manifestOf({
+    defaults: { enforceAgents: ["security-grok"] },
+    scopes: [{ name: "default", paths: ["**/*"], config: "." }],
+  });
+  const rootConfig = await loadReviewConfig(root);
+  expect(rootConfig.agents.map((a) => a.id)).toEqual(["correctness", "security"]);
+  expect(rootConfig.setupWarnings).toHaveLength(1);
+  await expect(loadScopeConfig(root, manifest.scopes[0]!, manifest, rootConfig)).rejects.toThrow(
+    /enforceAgents lists "security-grok", but the root roster has no agent with that id/,
+  );
+});
+
+test("loadScopeConfig: a scope file extends the scope's own file, also when the root enforces that id", async () => {
+  const root = await makeRoot();
+  await writeConfigDir(path.join(root, "apps", "api", CONFIG_DIRNAME), {
+    config: "{}",
+    agents: {
+      security: "SCOPE SECURITY PROMPT",
+      "security-grok": "---\nextends: security\nmodel: xai/grok-5\n---\n",
+    },
+  });
+  const manifest = manifestOf({
+    defaults: { enforceAgents: ["security"] },
+    scopes: [
+      { name: "default", paths: ["**/*"], config: "." },
+      { name: "api", paths: ["apps/api/**"], config: "apps/api" },
+    ],
+  });
+  const rootConfig = await loadReviewConfig(root);
+  const scoped = await loadScopeConfig(root, manifest.scopes[1]!, manifest, rootConfig);
+  const byId = new Map(scoped.agents.map((a) => [a.id, a]));
+  // The enforced root agent replaces the scope's `security`, and still runs.
+  expect(byId.get("security")).toMatchObject({ alwaysRun: true, promptText: "SECURITY PROMPT" });
+  // `extends` was read in the scope's agents/, before the root agent came in.
+  expect(byId.get("security-grok")!.promptText).toBe("SCOPE SECURITY PROMPT");
+});
+
 test("loadScopeConfig: a nested scope's `includeSuggestions` sets its own floor, with a deprecation", async () => {
   const root = await makeRoot();
   await writeConfigDir(path.join(root, "apps", "api", CONFIG_DIRNAME), {

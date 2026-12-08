@@ -144,6 +144,13 @@ loader resolves them, see [LLP 0006][routing]), every scope's `config` must poin
 real `.expo-code-review/` directory inside the repo, and every scope glob must match at
 least one file — a scope whose paths match nothing ships prompts that review nothing.
 
+An agent file's `extends` value is one more. It must name another file in the same
+`agents/` directory that has no `extends` itself. The check calls the loader's own rule, so
+the two cannot disagree [observed: `agentExtendsIssue`]. The loader leaves such a file out
+with a setup warning ([LLP 0006][extends]), so an `enforceAgents` id must also name a file
+that loads: a file that exists but does not load would stop every routed review after the
+merge, and only this check sees it before.
+
 ## What Gets Scanned
 
 Setup dirs are found by walking the tree, not by reading `routing.jsonc`: a scope dir the
@@ -216,4 +223,5 @@ same annotation will pass one checker and fail the other.
 [dialect]: 0004-diff-noise-and-prompts.explainer.md#the-mini-glob-dialect
 [verify5]: 0005-verification-fingerprints-rendering.explainer.md#verifier-confinement-and-fail-open
 [routing]: 0006-config-schema-loading-routing.explainer.md#routing-manifest
+[extends]: 0006-config-schema-loading-routing.explainer.md#agent-extends
 [pipeline]: 0002-review-engine-pipeline.explainer.md#pipeline-stages

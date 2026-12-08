@@ -148,8 +148,8 @@ export async function loadReviewConfig(
   options: LoadConfigOptions = {},
 ): Promise<LoadedConfig> {
   const dir = resolveConfigDir(repoRoot, options.configDir);
-  const { config: loaded } = await loadConfigDir(dir, ReviewConfigSchema);
-  const config = resolvePreCheckAgents(loaded);
+  const { config: loaded, unusableAgentIds } = await loadConfigDir(dir, ReviewConfigSchema);
+  const config = resolvePreCheckAgents(loaded, unusableAgentIds);
   assertMcpServerTokenEnvs(
     config.mcpServers,
     config.auth.flatMap((entry) => (entry.tokenEnv ? [entry.tokenEnv] : [])),
@@ -164,8 +164,12 @@ export async function loadReviewConfig(
 /**
  * Drop each `preCheckAgents` id that is not in the final roster, with a setup warning.
  * Runs after a scope's enforced agents are injected, so a scope may name one.
+ * `unusableAgentIds` are the files that do not run because of their `extends`.
  */
-export function resolvePreCheckAgents(config: LoadedConfig): LoadedConfig {
+export function resolvePreCheckAgents(
+  config: LoadedConfig,
+  unusableAgentIds: readonly string[] = [],
+): LoadedConfig {
   const { preCheckAgents: listed, ...rest } = config;
   if (!listed) {
     return config;
@@ -174,9 +178,10 @@ export function resolvePreCheckAgents(config: LoadedConfig): LoadedConfig {
   const known = listed.filter((id) => config.agents.some((agent) => agent.id === id));
   const warnings = listed
     .filter((id) => !known.includes(id))
-    .map(
-      (id) =>
-        `preCheckAgents lists "${id}", but ${label}/agents/ has no ${id}.md, so it is ignored. Add the agent, or remove the id.`,
+    .map((id) =>
+      unusableAgentIds.includes(id)
+        ? `preCheckAgents lists "${id}", but ${label}/agents/${id}.md does not run because of its \`extends\`, so it is ignored. Fix \`extends\` in that file, or remove the id.`
+        : `preCheckAgents lists "${id}", but ${label}/agents/ has no ${id}.md, so it is ignored. Add the agent, or remove the id.`,
     );
   const setupWarnings = [...(config.setupWarnings ?? []), ...warnings];
   return {
@@ -196,7 +201,12 @@ export function resolvePreCheckAgents(config: LoadedConfig): LoadedConfig {
 async function loadConfigDir(
   dir: string,
   schema: typeof ReviewConfigSchema | typeof ScopeReviewConfigSchema,
-): Promise<{ config: LoadedConfig; raw: Record<string, unknown> }> {
+): Promise<{
+  config: LoadedConfig;
+  raw: Record<string, unknown>;
+  /** The ids of the agent files that do not run because of their `extends`. */
+  unusableAgentIds: string[];
+}> {
   const configPath = ["config.jsonc", "config.json"]
     .map((name) => path.join(dir, name))
     .find((candidate) => existsSync(candidate));
@@ -291,27 +301,27 @@ async function loadConfigDir(
     const md = await readPrompt(path.join("agents", file));
     const id = file.replace(/\.md$/, "");
     const { paths, warning } = parseAgentPaths(md, path.join(label, "agents", file));
-    if (warning) {
-      setupWarnings.push(warning);
-    }
     const { mention, warning: mentionWarning } = parseAgentMention(
       md,
       path.join(label, "agents", file),
     );
-    if (mentionWarning) {
-      setupWarnings.push(mentionWarning);
-    }
     const { effort, warning: effortWarning } = parseAgentEffort(
       md,
       path.join(label, "agents", file),
     );
-    if (effortWarning) {
-      setupWarnings.push(effortWarning);
+    const keyWarnings = [warning, mentionWarning, effortWarning].filter(
+      (keyWarning): keyWarning is string => keyWarning !== undefined,
+    );
+    // A file with `extends` may not run, so its key warnings wait until that is known.
+    if (md.data.extends === undefined) {
+      setupWarnings.push(...keyWarnings);
     }
     agentEntries.push({
       id,
       file: path.join(label, "agents", file),
       md,
+      extends: md.data.extends,
+      keyWarnings,
       agent: {
         id,
         description: md.data.description ?? "",
@@ -333,8 +343,9 @@ async function loadConfigDir(
   const agentEntryById = new Map(agentEntries.map((entry) => [entry.id, entry]));
   const agents: LoadedAgent[] = [];
   const extendedAgents: LoadedAgent[] = [];
+  const unusableAgentIds: string[] = [];
   for (const entry of agentEntries) {
-    if (entry.md.data.extends === undefined) {
+    if (entry.extends === undefined) {
       agents.push(entry.agent);
       continue;
     }
@@ -342,11 +353,13 @@ async function loadConfigDir(
     setupWarnings.push(...extended.warnings);
     if (extended.agent) {
       extendedAgents.push(extended.agent);
+    } else {
+      unusableAgentIds.push(entry.id);
     }
   }
   if (agents.length === 0) {
     throw new Error(
-      `Every agent file in ${CONFIG_DIRNAME}/agents/ has \`extends\`, so none holds a prompt. ` +
+      `Every agent file in ${CONFIG_DIRNAME}/agents/ has \`extends\`, so no agent can run. ` +
         "Remove `extends` from the file that holds the prompt.",
     );
   }
@@ -398,7 +411,7 @@ async function loadConfigDir(
     // Root-only, same reasoning as feedback.
     inline: parsed.inline ?? INLINE_CONFIG_DEFAULTS,
   };
-  return { config, raw: rawObject };
+  return { config, raw: rawObject, unusableAgentIds };
 }
 
 /**
@@ -508,6 +521,7 @@ export async function loadScopeConfig(
 ): Promise<LoadedScopeConfig> {
   let base: LoadedConfig;
   let commentTag: string;
+  let unusableAgentIds: string[] = [];
   if (scope.config === ".") {
     base = rootConfig;
     // The default scope keeps the ROOT comment marker so the existing single
@@ -524,8 +538,9 @@ export async function loadScopeConfig(
       );
     }
     const dir = configDirFor(path.join(root, scope.config));
-    const { config } = await loadConfigDir(dir, ScopeReviewConfigSchema);
-    base = config;
+    const loaded = await loadConfigDir(dir, ScopeReviewConfigSchema);
+    base = loaded.config;
+    unusableAgentIds = loaded.unusableAgentIds;
     // Non-default scopes never carry their own marker (the scope schema rejects
     // commentTag): ci derives `<rootTag>:<scope>` for per-scope comments, so the
     // loaded value here is only the manifest default, for display/doctor.
@@ -553,7 +568,7 @@ export async function loadScopeConfig(
   }
 
   return {
-    ...resolvePreCheckAgents({ ...base, agents }),
+    ...resolvePreCheckAgents({ ...base, agents }, unusableAgentIds),
     // Only when there are any, so a scope without them keeps its review-cache key.
     ...(manifest.defaults.enforceAgents.length > 0
       ? { enforcedAgents: [...manifest.defaults.enforceAgents] }
@@ -737,7 +752,29 @@ interface AgentFileEntry {
   /** The file as a setup warning names it. */
   file: string;
   md: ReturnType<typeof parseFrontmatter>;
+  /** The file's `extends` value, when it has the key. */
+  extends: string | undefined;
+  /** The file's `paths`, `mention` and `effort` warnings. */
+  keyWarnings: string[];
   agent: LoadedAgent;
+}
+
+// @ref LLP 0006#agent-extends [implements] — one rule for the loader and `ecr ref-check`, so they agree on which files give an agent
+/**
+ * Why the `extends` of agent file `id` names no usable base file, or null when it names one.
+ * `files` holds every agent file of the same `agents/` directory by id.
+ */
+export function agentExtendsIssue(
+  id: string,
+  files: ReadonlyMap<string, { extends: string | undefined }>,
+): "no-base" | "base-extends" | null {
+  const target = files.get(id)?.extends;
+  // An empty value names no file, even when a file is called `.md`.
+  const base = target ? files.get(target) : undefined;
+  if (!base || target === id) {
+    return "no-base";
+  }
+  return base.extends === undefined ? null : "base-extends";
 }
 
 /**
@@ -751,19 +788,20 @@ function extendAgent(
   entries: ReadonlyMap<string, AgentFileEntry>,
 ): { agent?: LoadedAgent; warnings: string[] } {
   const { id, file, md, agent: own } = entry;
-  const base = entries.get(md.data.extends ?? "");
-  if (!base || base === entry) {
+  const issue = agentExtendsIssue(id, entries);
+  const base = entries.get(entry.extends ?? "");
+  if (issue === "no-base" || !base) {
     return {
       warnings: [
         // The value is not repeated, for the same reason as in parseAgentEffort.
-        `${file}: \`extends\` does not name another file in agents/, so this agent has no ` +
-          "prompt and does not run. Fix: write the id of an agent file in the same directory " +
-          "(its file name without `.md`) with nothing after it (a `# comment` goes on its own " +
-          "line), or remove `extends` and write the prompt in this file.",
+        `${file}: \`extends\` does not name another file in agents/, so this agent does not ` +
+          "run. Fix: write the id of an agent file in the same directory (its file name " +
+          "without `.md`) with nothing after it (a `# comment` goes on its own line), or " +
+          "remove `extends` and write the prompt in this file.",
       ],
     };
   }
-  if (base.md.data.extends !== undefined) {
+  if (issue === "base-extends") {
     return {
       warnings: [
         `${file}: \`extends\` names a file that has \`extends\` itself, and only one level is ` +
@@ -771,7 +809,7 @@ function extendAgent(
       ],
     };
   }
-  const warnings =
+  const bodyWarnings =
     md.body.trim() === ""
       ? []
       : [
@@ -782,6 +820,8 @@ function extendAgent(
   // what the agent does without it.
   const sets = (key: string): boolean => md.data[key] !== undefined;
   const ownsModel = sets("model");
+  // `temperature` has no warning, so an invalid one counts as not set.
+  const ownsTemperature = sets("temperature") && Number.isFinite(Number(md.data.temperature));
   const paths = sets("paths") ? own.paths : base.agent.paths;
   const mention = sets("mention") ? own.mention : base.agent.mention;
   const effort = ownsModel || sets("effort") ? own.effort : base.agent.effort;
@@ -791,14 +831,15 @@ function extendAgent(
       description: sets("description") ? own.description : base.agent.description,
       alwaysRun: sets("alwaysRun") ? own.alwaysRun : base.agent.alwaysRun,
       model: ownsModel ? own.model : base.agent.model,
-      temperature: ownsModel || sets("temperature") ? own.temperature : base.agent.temperature,
+      temperature: ownsModel || ownsTemperature ? own.temperature : base.agent.temperature,
       tools: own.tools,
       promptText: base.agent.promptText,
       ...(paths ? { paths } : {}),
       ...(mention ? { mention } : {}),
       ...(effort ? { effort } : {}),
     },
-    warnings,
+    // Only here: the key warnings say what a running agent does.
+    warnings: [...entry.keyWarnings, ...bodyWarnings],
   };
 }
 
@@ -931,7 +972,15 @@ function frontmatterWarnings(
     return [
       `${file}: its frontmatter does not start on the first line (${hidden.cause}), so ` +
         "every key in it is ignored, including `description`, `alwaysRun`, `model`, `paths` " +
-        `and \`effort\`. Fix: ${hidden.fix}.`,
+        `and \`effort\`.${hidden.extends ? IGNORED_EXTENDS_NOTE : ""} Fix: ${hidden.fix}.`,
+    ];
+  }
+  const unclosed = unclosedFrontmatter(raw);
+  if (unclosed) {
+    return [
+      `${file}: its frontmatter has no closing \`---\` line, so every key in it is ignored ` +
+        `and the whole file is the prompt.${unclosed.extends ? IGNORED_EXTENDS_NOTE : ""} ` +
+        "Fix: add a `---` line below the last key.",
     ];
   }
   const warnings: string[] = [];
@@ -952,28 +1001,53 @@ function frontmatterWarnings(
  * not look, or null when it does not. The scaffolded templates once opened with an
  * `@ref` HTML comment above the `---`, and repos scaffolded then still do.
  */
-function hiddenFrontmatter(raw: string): { cause: string; fix: string } | null {
+function hiddenFrontmatter(raw: string): { cause: string; fix: string; extends: boolean } | null {
   if (raw.startsWith("---")) {
     return null;
   }
   // `\s` also matches a byte-order mark.
   const lead = raw.match(/^(?:\s+|<!--[\s\S]*?-->)+/)?.[0];
-  if (!lead || Object.keys(parseFrontmatter(raw.slice(lead.length)).data).length === 0) {
+  const data: Record<string, string> = lead ? parseFrontmatter(raw.slice(lead.length)).data : {};
+  if (!lead || Object.keys(data).length === 0) {
     return null;
   }
+  const hasExtends = data.extends !== undefined;
   if (lead.startsWith("﻿")) {
     return {
       cause: "the file starts with a byte-order mark",
       fix: "save it as UTF-8 without a byte-order mark",
+      extends: hasExtends,
     };
   }
   if (lead.includes("<!--")) {
     return {
       cause: "an HTML comment comes first",
       fix: "move the comment below the closing `---`",
+      extends: hasExtends,
     };
   }
-  return { cause: "blank lines come first", fix: "delete the lines above the opening `---`" };
+  return {
+    cause: "blank lines come first",
+    fix: "delete the lines above the opening `---`",
+    extends: hasExtends,
+  };
+}
+
+/** What an ignored frontmatter means for a file that has `extends` in it. */
+const IGNORED_EXTENDS_NOTE =
+  " That includes `extends`, so this file runs as an agent with its own text as the prompt.";
+
+/**
+ * Whether the file opens a frontmatter and never closes it, and whether that frontmatter
+ * has `extends`.
+ * A first line of `---` with no key below it is a Markdown rule, not a frontmatter.
+ */
+// @ref LLP 0006#agent-extends [constrained-by] — a file with `extends` is all frontmatter, so a missing closing line is easy to write and must not load silently
+function unclosedFrontmatter(raw: string): { extends: boolean } | null {
+  if (!/^---[ \t]*\r?\n[A-Za-z0-9_-]+:/.test(raw) || raw.includes("\n---", 3)) {
+    return null;
+  }
+  return { extends: parseFrontmatter(`${raw}\n---`).data.extends !== undefined };
 }
 
 /** Why a `paths` glob can never match a repo-relative changed file, or null when it can. */
