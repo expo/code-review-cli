@@ -5,6 +5,7 @@ import path from "node:path";
 
 import {
   chunkByLines,
+  stallCause,
   applyReviewPolicy,
   runGrowableQueue,
   decisionAfterVerification,
@@ -1011,4 +1012,10 @@ describe("selectReviewers: the effort note names only selected reviewers", () =>
       "has no effect for ios:",
     );
   });
+});
+
+test("a stall quotes the provider error, or says the cause is unknown", () => {
+  expect(stallCause(undefined)).toContain("returned no error, so the cause is not known");
+  expect(stallCause(undefined)).not.toMatch(/rate.?limit/i);
+  expect(stallCause("Overloaded:\n`retry`  later")).toContain(`"Overloaded: 'retry' later"`);
 });

@@ -22,6 +22,7 @@ import {
   buildOpencodeConfig,
   CLAUDE_CODE_ENGINE,
   CROSS_CUTTING_AGENT,
+  oneLine,
   promptAndParse,
   resolveOpencodeCli,
   serverStopped,
@@ -1079,20 +1080,9 @@ export async function runReview(
         const couldStillReduce =
           (canSubdivide && task.depth < MAX_SUBDIVIDE_DEPTH) || !task.fallback;
         if (error.reason === "stall") {
-          taskProgress(
-            task,
-            `its model requests went silent (stalled) and did not recover — ` +
-              `most likely provider rate limiting; reporting a coverage gap`,
-          );
-          // Name the likely cause. OpenCode retries a 429 internally without surfacing
-          // it, so provider throttling reaches us as pure silence — indistinguishable
-          // from a wedged connection, and the single most common reason a pass produces
-          // nothing at all. Saying "went silent" alone sends people hunting for a bug
-          // in the reviewer instead of checking their usage window.
+          taskProgress(task, `stalled and did not recover — reporting a coverage gap`);
           incomplete.push(
-            `${capitalize(task.coverageLabel)} could not run: its model requests went silent and produced no output, even after being retried. ` +
-              `The usual cause is the model provider rate-limiting the account (a subscription credential over its usage window), which reaches this tool as silence rather than an error; ` +
-              `those changes were not fully reviewed.`,
+            `${capitalize(task.coverageLabel)} could not run: ${stallCause(error.providerMessage)}`,
           );
         } else if (couldStillReduce) {
           taskProgress(
@@ -2475,6 +2465,22 @@ export async function resolveReadRoot(
     );
     return null;
   }
+}
+
+/**
+ * The coverage note for a stalled pass. Quote the provider error OpenCode retried;
+ * with none, say the cause is not known instead of guessing. Exported for tests.
+ */
+// @ref LLP 0003#retry-taxonomy [implements] — a stall quotes the provider error OpenCode reported, or says the cause is unknown
+export function stallCause(providerMessage?: string): string {
+  const cause = providerMessage
+    ? `The provider returned this error: "${oneLine(providerMessage)}".`
+    : `The provider returned no error, so the cause is not known.`;
+  return (
+    `its model requests stopped producing output and did not recover after a retry. ${cause} ` +
+    `Re-run the review. If it stalls again, check the provider account's usage and the provider's status page. ` +
+    `Those changes were not fully reviewed.`
+  );
 }
 
 /** Capitalize the first letter (coverage notes read as sentences). */

@@ -1043,12 +1043,15 @@ export class AgentTimeoutError extends Error {
    * notes must not conflate them.
    */
   readonly reason: "time" | "stall";
+  /** The last provider error OpenCode retried in this pass. Absent: none was reported. */
+  readonly providerMessage?: string;
   constructor(
     agent: string,
     minutes: number,
     cost = 0,
     tokens?: TokenUsage,
     reason: "time" | "stall" = "time",
+    providerMessage?: string,
   ) {
     super(
       reason === "stall"
@@ -1059,6 +1062,7 @@ export class AgentTimeoutError extends Error {
     this.cost = cost;
     this.tokens = tokens;
     this.reason = reason;
+    this.providerMessage = providerMessage;
   }
 }
 
@@ -1124,6 +1128,7 @@ export async function promptAgent(
     carriedCost += spent.cost;
     carriedTokens = addTokenUsage(addTokenUsage({}, carriedTokens), spent.tokens);
   };
+  const providerRetry: { message?: string } = {};
 
   /**
    * Last chance to get something out of a pass that hit its ceiling: interrupt the
@@ -1139,7 +1144,14 @@ export async function promptAgent(
     await abortQuietly(handle, sessionID);
     const minutes = Math.round(maxWaitMs / 60000);
     if (!args.finalizeOnTimeout) {
-      throw new AgentTimeoutError(args.agent, minutes, carriedCost, carriedTokens, reason);
+      throw new AgentTimeoutError(
+        args.agent,
+        minutes,
+        carriedCost,
+        carriedTokens,
+        reason,
+        providerRetry.message,
+      );
     }
     // Only messages after this point count as the answer.
     const baseline = (await fetchMessages(handle, sessionID)).length;
@@ -1162,6 +1174,7 @@ export async function promptAgent(
         onActivity: args.onActivity,
         reportedTools,
         stallMs: FINALIZE_STALL_MS,
+        providerRetry,
       });
       return { ...carry(result), truncated: true };
     } catch (finalizeError) {
@@ -1174,6 +1187,7 @@ export async function promptAgent(
           carriedCost,
           carriedTokens,
           reason,
+          providerRetry.message,
         );
       }
       throw finalizeError;
@@ -1206,6 +1220,7 @@ export async function promptAgent(
           reportedTools,
           maxToolCalls: args.maxToolCalls,
           stallMs: stallWindowMs(maxWaitMs),
+          providerRetry,
         }),
       );
     } catch (error) {
@@ -1513,6 +1528,28 @@ async function abortQuietly(handle: OpencodeHandle, sessionID: string): Promise<
   }
 }
 
+/** The session's retry status, if OpenCode is retrying a provider error. Fails soft. */
+async function fetchRetryStatus(
+  handle: OpencodeHandle,
+  sessionID: string,
+): Promise<{ attempt: number; message: string } | undefined> {
+  try {
+    const status = unwrap<Record<string, any>>(await handle.client.session.status())?.[sessionID];
+    if (status?.type === "retry" && typeof status.message === "string") {
+      return { attempt: Number(status.attempt) || 0, message: status.message };
+    }
+  } catch {
+    // No evidence, never an error.
+  }
+  return undefined;
+}
+
+/** Collapse untrusted provider text to one bounded line for logs and notes. */
+export function oneLine(text: string, max = 200): string {
+  const flat = text.replace(/\s+/g, " ").replace(/`/g, "'").trim();
+  return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
+}
+
 /**
  * Poll a session for the first assistant message at or after `fromIndex` to
  * complete. `fromIndex` lets a follow-up prompt (finalize, corrective retry)
@@ -1533,6 +1570,8 @@ async function pollForCompletion(
     /** No-progress ceiling. Undefined = no stall watchdog (never wait forever on
      * a wedged request unless the caller has its own reason to). */
     stallMs?: number;
+    /** Receives the provider message of each retry OpenCode reports. */
+    providerRetry?: { message?: string };
   },
 ): Promise<PromptResult> {
   // Best-effort usage of the in-progress assistant message, so a task that times
@@ -1546,6 +1585,7 @@ async function pollForCompletion(
   // at all (a wedged submission) also trips the watchdog.
   let lastProgressAt = startedAt;
   let lastFingerprint = "";
+  let lastRetryAttempt: number | undefined;
   const emit = (line: string): void => {
     lastEmitAt = Date.now();
     opts.onActivity?.(line);
@@ -1567,6 +1607,17 @@ async function pollForCompletion(
         `still working… ${Math.round((Date.now() - startedAt) / 1000)}s elapsed` +
           (idleMs >= HEARTBEAT_MS ? ` (no new output for ${Math.round(idleMs / 1000)}s)` : ""),
       );
+    }
+
+    // OpenCode retries a provider error (429, overloaded, 5xx) itself and reports it
+    // only in the session status. Keep its message, so a stall can name the cause.
+    if (opts.providerRetry) {
+      const retry = await raceDeadline(fetchRetryStatus(handle, sessionID), opts.deadline);
+      if (retry !== DEADLINE_SENTINEL && retry && retry.attempt !== lastRetryAttempt) {
+        lastRetryAttempt = retry.attempt;
+        opts.providerRetry.message = retry.message;
+        emit(`provider error — OpenCode retry ${retry.attempt}: ${oneLine(retry.message)}`);
+      }
     }
 
     // Bound the fetch by the deadline: a stalled server can't push the task past

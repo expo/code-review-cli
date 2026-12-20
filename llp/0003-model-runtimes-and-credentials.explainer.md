@@ -528,7 +528,11 @@ request is distinct from a slow-but-thinking one and from a genuine timeout. It 
 exactly one clean-slate retry (fresh session) if budget remains, but is first checked
 against rate-limit evidence: stall plus recent explicit evidence means **wait**, not
 retry, because re-sending the whole context into a limited account only makes it worse
-([observed] `opencode.ts:526-587`; incident eas-cli#4084). The stall watchdog window is
+([observed] `opencode.ts:526-587`; incident eas-cli#4084). OpenCode retries a provider error
+(429, overloaded, 5xx) itself and reports it only as a session status of type `retry`.
+The poll loop reads that status and keeps the pass's last provider message. A stall's
+coverage note quotes it, or says the cause is not known (`stallCause`; incident
+expo/expo#55804). The stall watchdog window is
 always capped at half the pass's own `maxWaitMs` so it can never outlast the deadline it
 protects ([observed] `opencode.ts:552-555`).
 
